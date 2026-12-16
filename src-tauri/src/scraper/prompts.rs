@@ -233,8 +233,23 @@ const JSON_LD_LIMIT: usize = 15_000;
 
 /// Whether `html` is too long to send as it is, so `page_for_prompt` sends
 /// its text instead.
-pub fn page_is_sent_as_text(html: &str) -> bool {
+fn page_is_sent_as_text(html: &str) -> bool {
     html.len() > PAGE_LIMIT
+}
+
+/// The page's structured data, as far as it is sent.
+fn structured_data(html: &str) -> String {
+    let data = super::html_extractor::json_ld_blocks(html).join("\n");
+    crate::str_utils::safe_prefix(&data, JSON_LD_LIMIT).to_string()
+}
+
+/// Whether the AI was sent all of the page's text, so asking again with the
+/// text alone can't find more.
+pub fn all_text_was_sent(html: &str) -> bool {
+    page_is_sent_as_text(html) && {
+        let text = super::http_client::ScraperHttpClient::html_to_text(html);
+        text.len() <= PAGE_LIMIT - structured_data(html).len()
+    }
 }
 
 /// What to send the AI of a page. A short page goes as it is. Shop pages run
@@ -245,8 +260,7 @@ fn page_for_prompt(html: &str) -> String {
     if !page_is_sent_as_text(html) {
         return html.to_string();
     }
-    let data = super::html_extractor::json_ld_blocks(html).join("\n");
-    let data = crate::str_utils::safe_prefix(&data, JSON_LD_LIMIT);
+    let data = structured_data(html);
     let text = super::http_client::ScraperHttpClient::html_to_text(html);
     let text = crate::str_utils::safe_prefix(&text, PAGE_LIMIT - data.len());
     if data.is_empty() {
@@ -851,7 +865,7 @@ mod tests {
              <body><p>Nozzle 190-230\u{b0}C</p></body></html>",
             "var x = 1;".repeat(20_000)
         );
-        assert!(page_is_sent_as_text(&html));
+        assert!(all_text_was_sent(&html));
         let prompt = build_html_extraction_prompt("PolyTerra PLA", &html);
         assert!(prompt.contains("Nozzle 190-230\u{b0}C"));
         assert!(prompt.contains("{\"name\":\"PolyTerra\"}"));
@@ -860,12 +874,14 @@ mod tests {
         // However much text a page has, the prompt stays bounded.
         let wordy = format!("<body><p>{}</p></body>", "wörds ".repeat(50_000));
         assert!(page_for_prompt(&wordy).len() <= PAGE_LIMIT + 50);
+        assert!(!all_text_was_sent(&wordy), "the rest was cut off");
     }
 
     #[test]
     fn a_short_page_is_sent_as_it_is() {
         let html = "<table><tr><td>Bed</td><td>60</td></tr></table>";
         assert_eq!(page_for_prompt(html), html);
+        assert!(!all_text_was_sent(html), "it was sent as HTML");
     }
 
     #[test]

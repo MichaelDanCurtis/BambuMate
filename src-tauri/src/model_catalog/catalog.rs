@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 use tracing::{debug, info, warn};
 
-use super::recommend::classify_tier;
+use super::recommend::{classify_tier, UNSUITABLE_TIER};
 
 const BUNDLED_MODELS_DEV: &str = include_str!("../../resources/model_catalog/models_dev.json");
 const BUNDLED_OPENROUTER: &str = include_str!("../../resources/model_catalog/openrouter.json");
@@ -336,6 +336,13 @@ async fn fetch_live(provider: &str) -> Result<Vec<CatalogEntry>, String> {
     }
 }
 
+/// An image generator also takes photos and answers in text, and is often the
+/// newest and cheapest of its family, but it isn't made for reading specs or
+/// judging a print.
+fn draws_pictures(output_modalities: &[String]) -> bool {
+    output_modalities.iter().any(|m| m == "image")
+}
+
 // ---- models.dev parser ------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -366,6 +373,8 @@ struct ModelsDevModel {
 struct ModelsDevModalities {
     #[serde(default)]
     input: Vec<String>,
+    #[serde(default)]
+    output: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -402,7 +411,10 @@ pub fn parse_models_dev(raw: &str, provider_key: &str) -> Result<Vec<CatalogEntr
         let release_date = m.release_date.as_deref().and_then(parse_release_date);
         let name = m.name.clone().unwrap_or_else(|| m.id.clone());
         let is_preview = detect_preview(&m.id, &name);
-        let quality_tier = classify_tier(provider_key, &m.id, &name);
+        let quality_tier = match &m.modalities {
+            Some(md) if draws_pictures(&md.output) => UNSUITABLE_TIER,
+            _ => classify_tier(provider_key, &m.id, &name),
+        };
 
         out.push(CatalogEntry {
             id: m.id.clone(),
@@ -464,6 +476,8 @@ struct OpenRouterTopProvider {
 struct OpenRouterArch {
     #[serde(default)]
     input_modalities: Vec<String>,
+    #[serde(default)]
+    output_modalities: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -503,7 +517,10 @@ pub fn parse_openrouter(raw: &str) -> Result<Vec<CatalogEntry>, String> {
             .unwrap_or((None, None));
         let name = m.name.clone().unwrap_or_else(|| m.id.clone());
         let is_preview = detect_preview(&m.id, &name);
-        let quality_tier = classify_tier("openrouter", &m.id, &name);
+        let quality_tier = match &m.architecture {
+            Some(a) if draws_pictures(&a.output_modalities) => UNSUITABLE_TIER,
+            _ => classify_tier("openrouter", &m.id, &name),
+        };
 
         out.push(CatalogEntry {
             id: m.id,
@@ -705,9 +722,11 @@ mod tests {
             let known = bundled_snapshot(provider);
             let entry = known.iter().find(|e| e.id == model);
             assert!(
-                entry.is_some_and(|e| e.supports_vision()),
+                entry.is_some_and(|e| e.supports_vision()
+                    && e.quality_tier >= super::super::recommend::MIN_QUALITY_TIER),
                 "{provider}: {model}"
             );
+            assert!(!model.contains("image"), "{provider}: {model}");
         }
         assert_eq!(default_model("local"), "default");
     }

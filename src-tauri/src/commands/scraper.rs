@@ -221,8 +221,8 @@ pub async fn extract_specs_from_url(
     specs.source_url = url.clone();
 
     // If HTML extraction got low confidence, fall back to text extraction,
-    // unless the text is what was just sent.
-    if specs.extraction_confidence < 0.3 && !crate::scraper::prompts::page_is_sent_as_text(&html) {
+    // unless all of the text was just sent.
+    if specs.extraction_confidence < 0.3 && !crate::scraper::prompts::all_text_was_sent(&html) {
         info!(
             "HTML extraction got low confidence ({:.2}), trying text extraction fallback",
             specs.extraction_confidence

@@ -62,6 +62,7 @@ impl ClaudeSpawner for ProcessSpawner {
         for (k, v) in &launch.env_set {
             cmd.env(k, v);
         }
+        super::own_group(&mut cmd);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
         let mut child = cmd
@@ -887,11 +888,16 @@ mod tests {
     #[tokio::test]
     async fn quitting_kills_the_process_and_removes_its_launch_files() {
         let (mut p, mut cli) = fake_cli();
-        let child = tokio::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .unwrap();
+        // Like the CLI running a shell command: killing only the direct child
+        // would leave the `sleep` behind.
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "sleep 60 & echo $!; wait"])
+            .stdout(Stdio::piped());
+        crate::agent::own_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
         let pid = child.id().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        let started: u32 = out.next_line().await.unwrap().unwrap().parse().unwrap();
         p.child = Some(child);
         let r = rig(Some("k"), vec![p]);
         r.backend.start_session("s1", r.opts.clone()).await.unwrap();
@@ -903,6 +909,7 @@ mod tests {
 
         assert!(!mcp.exists());
         crate::agent::tests::assert_dies(pid).await;
+        crate::agent::tests::assert_dies(started).await;
     }
 
     #[tokio::test]

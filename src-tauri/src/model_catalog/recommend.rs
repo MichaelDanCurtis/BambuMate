@@ -19,6 +19,9 @@ use super::catalog::CatalogEntry;
 /// Minimum quality tier considered "recommendation-worthy".
 pub const MIN_QUALITY_TIER: u8 = 4;
 
+/// The tier of a model that can be picked by hand but is never recommended.
+pub const UNSUITABLE_TIER: u8 = 1;
+
 /// Heuristic 1–5 quality tier keyed off provider + model id + display name.
 ///
 /// - 5: current flagship family (Opus, GPT-5, Gemini 3 Pro, Kimi K2.7)

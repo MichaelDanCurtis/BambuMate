@@ -120,10 +120,13 @@ impl FilamentCache {
     }
 }
 
-/// Below this confidence a result is a failed lookup rather than an answer
-/// (see the extraction prompts). Keeping it would hide the filament from every
-/// later search for a month.
-const MIN_CACHED_CONFIDENCE: f32 = 0.3;
+/// Below this confidence a result is a failed lookup rather than an answer.
+/// Keeping it would hide the filament from every later search for a month.
+///
+/// Two scales meet here. The AI is told to answer 0.0 when it found nothing
+/// and at least 0.3 otherwise; `html_extractor` adds up what it found, and a
+/// nozzle temperature alone is 0.15.
+const MIN_CACHED_CONFIDENCE: f32 = 0.1;
 
 fn worth_keeping(specs: &FilamentSpecs) -> bool {
     specs.extraction_confidence >= MIN_CACHED_CONFIDENCE
@@ -324,6 +327,19 @@ mod tests {
         let cache = FilamentCache::new(&dir.path().join("cache.db")).unwrap();
         let mut empty = make_test_specs("Empty");
         empty.extraction_confidence = 0.0;
+
+        // Read from a page without AI, which scores low even when it worked.
+        let page = "<p>Nozzle Temperature: 200-230\u{b0}C, Bed: 55-65\u{b0}C</p>";
+        let read = crate::scraper::html_extractor::extract(page, "Page PLA");
+        cache.put("Page PLA", &read, 30).unwrap();
+        let kept = cache
+            .get("Page PLA")
+            .unwrap()
+            .expect("a real answer is kept");
+        assert_eq!(kept.nozzle_temp_min, Some(200));
+        let nothing = crate::scraper::html_extractor::extract("<p>Sold out</p>", "Gone PLA");
+        cache.put("Gone PLA", &nothing, 30).unwrap();
+        assert!(cache.get("Gone PLA").unwrap().is_none());
 
         cache.put("PLA", &make_test_specs("Good"), 30).unwrap();
         cache.put("pla", &empty, 30).unwrap();

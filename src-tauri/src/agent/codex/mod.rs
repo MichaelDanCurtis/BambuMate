@@ -48,6 +48,7 @@ impl CodexSpawner for ProcessSpawner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        super::own_group(&mut cmd);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
         let mut child = cmd

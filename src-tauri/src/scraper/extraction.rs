@@ -750,7 +750,8 @@ async fn call_claude(
 
 /// The answer in a Claude Messages API reply: its first text block. Current
 /// models think before they answer unless told otherwise, so `content` often
-/// starts with a `thinking` block.
+/// starts with a `thinking` block. An answer that was cut off is an error: half
+/// of a JSON object can't be read, and the reason is worth more than that.
 pub(crate) fn claude_reply_text(reply: &serde_json::Value) -> Result<String, String> {
     let text = reply["content"]
         .as_array()
@@ -758,13 +759,13 @@ pub(crate) fn claude_reply_text(reply: &serde_json::Value) -> Result<String, Str
         .flatten()
         .filter(|block| block["type"] == "text")
         .find_map(|block| block["text"].as_str().filter(|t| !t.trim().is_empty()));
-    match (text, reply["stop_reason"].as_str()) {
-        (Some(text), _) => Ok(text.to_string()),
-        (None, Some("max_tokens")) => {
-            Err("Claude used up its reply limit before answering. Try again.".to_string())
+    match (reply["stop_reason"].as_str(), text) {
+        (Some("max_tokens"), _) => {
+            Err("Claude used up its reply limit before finishing. Try again.".to_string())
         }
-        (None, Some("refusal")) => Err("Claude declined to answer this request.".to_string()),
-        (None, _) => Err("No text content in Claude API response".to_string()),
+        (Some("refusal"), _) => Err("Claude declined to answer this request.".to_string()),
+        (_, Some(text)) => Ok(text.to_string()),
+        (_, None) => Err("No text content in Claude API response".to_string()),
     }
 }
 
@@ -1264,6 +1265,13 @@ mod tests {
         assert!(why("refusal").contains("declined"));
         assert!(why("end_turn").contains("No text content"));
         assert!(claude_reply_text(&serde_json::json!({})).is_err());
+        let cut_off = serde_json::json!({
+            "stop_reason": "max_tokens",
+            "content": [{"type": "text", "text": "{\"nozzle_temp"}]
+        });
+        assert!(claude_reply_text(&cut_off)
+            .unwrap_err()
+            .contains("reply limit"));
     }
 
     #[test]

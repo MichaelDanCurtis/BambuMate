@@ -14,8 +14,26 @@ pub mod tools;
 pub mod types;
 pub mod validate;
 
-/// Kills an agent process and what it started. Doesn't wait for it to exit.
+/// Starts the CLI in a process group of its own, for [`kill_tree`].
+fn own_group(cmd: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// Kills an agent process and what it started, except a command the CLI put
+/// in another process group itself. Doesn't wait for them to exit.
 fn kill_tree(child: &mut tokio::process::Child) {
+    // A CLI started with `own_group` leads a group with its pid as the id.
+    // For any other child there is no such group, and this does nothing.
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: killpg only sends a signal.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
     // On Windows the CLIs are .cmd shims over node: killing the shim alone
     // leaves node running, so take the whole tree down.
     #[cfg(windows)]
