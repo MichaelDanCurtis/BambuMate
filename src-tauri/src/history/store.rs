@@ -28,9 +28,9 @@ impl RefinementHistory {
             Connection::open(db_path).map_err(|e| format!("Failed to open history db: {}", e))?;
 
         // Give concurrent history and ledger access (install/duplicate/batch/delete
-        // can all touch this file from different commands) a brief window to
+        // can all touch this file from different commands) a window to
         // wait for a lock instead of failing immediately with SQLITE_BUSY.
-        conn.busy_timeout(std::time::Duration::from_secs(2))
+        conn.busy_timeout(crate::DB_BUSY_TIMEOUT)
             .map_err(|e| format!("Failed to set busy timeout: {}", e))?;
 
         conn.execute(

@@ -6,7 +6,6 @@
 //! Errors are plain sentences for the page. The SQLite detail is logged.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -518,7 +517,7 @@ impl CalibrationStore {
             std::fs::create_dir_all(parent).map_err(read_err)?;
         }
         let conn = Connection::open(&paths.db).map_err(read_err)?;
-        conn.busy_timeout(Duration::from_secs(2))
+        conn.busy_timeout(crate::DB_BUSY_TIMEOUT)
             .map_err(read_err)?;
         conn.pragma_update(None, "foreign_keys", true)
             .map_err(read_err)?;
@@ -913,6 +912,8 @@ impl CalibrationStore {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::calibration::tests::{Reading, Setup, TestKind};
 
@@ -1697,6 +1698,23 @@ mod tests {
             "no orphan rows"
         );
         assert_eq!(count(&paths, "results"), 1);
+    }
+
+    /// A slow disk can keep another connection's write going for seconds. The
+    /// save waits for it; the user's reading isn't lost.
+    #[test]
+    fn a_save_waits_for_a_slow_write_by_another_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = CalibrationPaths::in_dir(dir.path());
+        let first = CalibrationStore::open(&paths).unwrap();
+        let second = CalibrationStore::open(&paths).unwrap();
+        second.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let slow = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2500));
+            second.conn.execute_batch("COMMIT").unwrap();
+        });
+        assert!(first.create_run(&new_run("/first"), 1).is_ok());
+        slow.join().unwrap();
     }
 
     #[test]

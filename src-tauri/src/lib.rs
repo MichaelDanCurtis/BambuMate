@@ -20,6 +20,11 @@ pub mod slicer;
 pub mod stl_watcher;
 pub mod str_utils;
 
+/// How long a read or write of one of the SQLite files waits while another
+/// connection writes. Normally that is milliseconds, but on a slow disk, or
+/// with a virus scanner reading along, 2 seconds ran out and a save failed.
+pub(crate) const DB_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub use history::{AppliedChange, RefinementHistory, SessionDetail, SessionSummary};
 
 pub fn run() {
