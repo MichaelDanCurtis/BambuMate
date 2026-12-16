@@ -125,6 +125,7 @@ pub async fn printer_test_connection(
     {
         return Ok(outcome);
     }
+    let is_saved_one = service.runs(&config, access_code.as_deref());
     let live = service.live_connection();
     let (config, code) = blocking(move || {
         let saved = settings::load_config(&app);
@@ -135,9 +136,13 @@ pub async fn printer_test_connection(
     .await?;
     let params = service::client_params(&config, code)?;
     tracing::info!(serial = %config.serial, ip = %config.ip, "testing the printer connection");
-    let (outcome, report) = client::test_connection(params, Timing::default(), TEST_WAIT).await;
+    let (outcome, report) =
+        client::test_connection(params.clone(), Timing::default(), TEST_WAIT).await;
     if let Some(report) = report {
         service.keep_tested_report(&config.serial, report);
+    }
+    if is_saved_one && outcome.connection == ConnectionState::Connected {
+        service.reconnect(params);
     }
     Ok(outcome)
 }

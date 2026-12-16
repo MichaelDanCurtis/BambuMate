@@ -660,6 +660,30 @@ impl PrinterService {
         });
     }
 
+    /// Connects again now, after a test showed that the printer answers the
+    /// saved settings: a client that couldn't reach it waits up to a minute
+    /// between tries, and one it refused has stopped. Does nothing while
+    /// connected, or if `params` isn't what the service connects with.
+    pub fn reconnect(&self, params: ClientParams) {
+        let (config, key) = {
+            let live = self.inner.live.lock().unwrap();
+            let Some(config) = live.config.clone() else {
+                return;
+            };
+            let key = ConnKey::new(&config, &params);
+            if live.connection == ConnectionState::Connected || live.key.as_ref() != Some(&key) {
+                return;
+            }
+            (config, key)
+        };
+        let generation = self.configure(config, Some(key));
+        self.send(Command {
+            generation,
+            start: Some(params),
+            done: None,
+        });
+    }
+
     /// Takes `config` without a restart if the running client already uses
     /// `key` and isn't stopped on a state that needs the user.
     fn update_in_place(&self, config: &PrinterConfig, key: &ConnKey) -> bool {
@@ -739,8 +763,9 @@ impl PrinterService {
     /// can't ask for a full report for minutes. When this printer is the
     /// configured one, its state becomes this report, which is newer than
     /// any full report the live connection had; otherwise it is kept for
-    /// the connection a save would start. The print journal never sees it:
-    /// it records only what the live connection hears.
+    /// the connection a save would start. The print journal isn't told: it
+    /// records what the live connection hears, though that is read on top of
+    /// this report.
     pub fn keep_tested_report(&self, serial: &str, report: Vec<u8>) {
         {
             let mut live = self.inner.live.lock().unwrap();
@@ -860,7 +885,7 @@ impl PrinterService {
     /// Whether a Test connection for `request` would test exactly what the
     /// running client connects with: the same IP, serial and pin, and no
     /// typed access code or the same one.
-    fn runs(&self, request: &PrinterConfig, typed_code: Option<&str>) -> bool {
+    pub(crate) fn runs(&self, request: &PrinterConfig, typed_code: Option<&str>) -> bool {
         let live = self.inner.live.lock().unwrap();
         let (Some(config), Some(key)) = (&live.config, &live.key) else {
             return false;
@@ -2149,11 +2174,17 @@ mod tests {
         let runner: Runner = {
             let runs = runs.clone();
             Arc::new(move |_params, events, _timing| {
-                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let first = runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                 Box::pin(async move {
-                    let _ = events
-                        .send(ClientEvent::Connection(ConnectionState::AuthFailed))
-                        .await;
+                    let state = if first {
+                        ConnectionState::AuthFailed
+                    } else {
+                        ConnectionState::Connected
+                    };
+                    let _ = events.send(ClientEvent::Connection(state)).await;
+                    if !first {
+                        std::future::pending::<()>().await;
+                    }
                 })
             })
         };
@@ -2175,21 +2206,31 @@ mod tests {
         let rejection = RejectionSlot::default();
         let verifier =
             PrinterCertVerifier::with_trust(&ca.pem, &[], serial, None, rejection.clone()).unwrap();
-        svc.start_with(
-            config_for(serial),
-            ClientParams {
-                host: "127.0.0.1".into(),
-                port: 1,
-                serial: serial.into(),
-                access_code: "12345678".into(),
-                tls: client_config(Arc::new(verifier)).unwrap(),
-                rejection,
-            },
-        );
+        let params = ClientParams {
+            host: "127.0.0.1".into(),
+            port: 1,
+            serial: serial.into(),
+            access_code: "12345678".into(),
+            tls: client_config(Arc::new(verifier)).unwrap(),
+            rejection,
+        };
+        svc.start_with(config_for(serial), params.clone());
         wait_for(|| svc.connection() == ConnectionState::AuthFailed).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(svc.connection(), ConnectionState::AuthFailed);
+
+        // A test that got through with the same settings starts it again;
+        // one with other settings, or while connected, changes nothing.
+        let mut other = params.clone();
+        other.access_code = "87654321".into();
+        svc.reconnect(other);
+        assert_eq!(svc.connection(), ConnectionState::AuthFailed);
+        svc.reconnect(params.clone());
+        wait_for(|| svc.connection() == ConnectionState::Connected).await;
+        svc.reconnect(params);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
         svc.stop();
     }
 

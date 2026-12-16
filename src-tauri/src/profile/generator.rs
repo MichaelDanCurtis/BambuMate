@@ -117,6 +117,112 @@ pub fn find_existing_filament_id(
     None
 }
 
+/// `value` as a preset holds it: up to three decimals, no trailing zeros.
+pub(crate) fn decimal(value: f32) -> String {
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// The list to write when a field's value becomes `new`. A preset can hold
+/// one value per nozzle variant, and BambuMate shows and reasons about the
+/// first: the others change with it only where they were the same. A
+/// different one, such as a high-flow nozzle's, was chosen for that variant
+/// and stays.
+///
+/// `own` is the field in the preset's file; `read` is what Bambu Studio reads
+/// for it, which comes from the parent where the file says nothing or "nil".
+pub(crate) fn with_first_value(
+    own: Option<&serde_json::Value>,
+    read: Option<&serde_json::Value>,
+    new: &str,
+) -> serde_json::Value {
+    fn list(value: Option<&serde_json::Value>) -> Option<&Vec<serde_json::Value>> {
+        value
+            .and_then(|v| v.as_array())
+            .filter(|items| !items.is_empty())
+    }
+    let Some(read) = list(read).or(list(own)) else {
+        return serde_json::json!([new]);
+    };
+    let own = list(own).filter(|own| own.len() == read.len());
+    read.iter()
+        .enumerate()
+        .map(|(i, value)| {
+            if *value == read[0] {
+                new.into()
+            } else {
+                own.map_or(value, |own| &own[i]).clone()
+            }
+        })
+        .collect()
+}
+
+/// Writes the specs the user changed in an existing preset, and nothing
+/// else: the form shows one rounded value for a field that may hold several,
+/// so writing back what it merely displays would lose the rest.
+///
+/// A new flow is kept within what a nozzle of `nozzle_diameter` can melt.
+/// Returns whether anything changed.
+pub fn apply_spec_edits(
+    profile: &mut FilamentProfile,
+    edited: &FilamentSpecs,
+    nozzle_diameter: Option<f32>,
+) -> bool {
+    let shown = extract_specs_from_profile(profile);
+    let written = |specs: &FilamentSpecs| {
+        let mut fields = FilamentProfile::from_map(serde_json::Map::new());
+        apply_specs_to_profile(&mut fields, specs);
+        fields
+    };
+    let before = written(&shown);
+    let mut after = written(edited);
+    let flow = "filament_max_volumetric_speed";
+    if let Some(diameter) = nozzle_diameter {
+        if after.raw().get(flow) != before.raw().get(flow) {
+            for cut in crate::profile::nozzle::apply_nozzle_limits(&mut after, diameter) {
+                tracing::info!(
+                    "Clamped {} for {}mm nozzle: {} -> {}",
+                    cut.field,
+                    diameter,
+                    cut.from,
+                    cut.to
+                );
+            }
+        }
+    }
+
+    let mut changed = false;
+    for (key, value) in after.raw() {
+        if before.raw().get(key) == Some(value) {
+            continue;
+        }
+        let current = profile.raw().get(key);
+        let value = match (current, after.get_first_array_value(key)) {
+            (Some(serde_json::Value::Array(_)), Some(new)) => with_first_value(current, None, new),
+            _ => value.clone(),
+        };
+        profile.raw_mut().insert(key.clone(), value);
+        changed = true;
+    }
+
+    // Recompose the full name, preserving the " @printer" suffix.
+    if (&edited.brand, &edited.material, &edited.serial)
+        != (&shown.brand, &shown.material, &shown.serial)
+    {
+        let name = profile.name().unwrap_or("");
+        let suffix = name.find(" @").map_or("", |i| &name[i..]);
+        let serial = if edited.serial.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", edited.serial)
+        };
+        let name = format!("{} {}{serial}{suffix}", edited.brand, edited.material);
+        profile.set_string("name", name);
+        changed = true;
+    }
+    changed
+}
+
 /// Apply scraped filament specs to a profile, overriding the base profile values.
 ///
 /// All array fields are set with exactly 2 elements for dual-extruder compatibility.
@@ -212,17 +318,13 @@ pub fn apply_specs_to_profile(profile: &mut FilamentProfile, specs: &FilamentSpe
 
     // === Flow & volumetric speed ===
     if let Some(mvs) = specs.max_volumetric_speed {
-        set_dual(
-            profile,
-            "filament_max_volumetric_speed",
-            format!("{:.0}", mvs),
-        );
+        set_dual(profile, "filament_max_volumetric_speed", decimal(mvs));
     }
     if let Some(ratio) = specs.filament_flow_ratio {
-        set_dual(profile, "filament_flow_ratio", format!("{:.2}", ratio));
+        set_dual(profile, "filament_flow_ratio", decimal(ratio));
     }
     if let Some(pa) = specs.pressure_advance {
-        set_dual(profile, "pressure_advance", format!("{:.3}", pa));
+        set_dual(profile, "pressure_advance", decimal(pa));
     }
 
     // === Fan/cooling ===
@@ -256,11 +358,7 @@ pub fn apply_specs_to_profile(profile: &mut FilamentProfile, specs: &FilamentSpe
 
     // === Retraction ===
     if let Some(dist) = specs.retraction_distance_mm {
-        set_dual(
-            profile,
-            "filament_retraction_length",
-            format!("{:.1}", dist),
-        );
+        set_dual(profile, "filament_retraction_length", decimal(dist));
     }
     if let Some(speed) = specs.retraction_speed_mm_s {
         set_dual(profile, "filament_retraction_speed", speed.to_string());
@@ -276,7 +374,7 @@ pub fn apply_specs_to_profile(profile: &mut FilamentProfile, specs: &FilamentSpe
 
     // === Physical properties ===
     if let Some(density) = specs.density_g_cm3 {
-        set_dual(profile, "filament_density", format!("{:.2}", density));
+        set_dual(profile, "filament_density", decimal(density));
     }
     if let Some(vitrification) = specs.temperature_vitrification {
         set_dual(
@@ -286,7 +384,7 @@ pub fn apply_specs_to_profile(profile: &mut FilamentProfile, specs: &FilamentSpe
         );
     }
     if let Some(cost) = specs.filament_cost {
-        set_dual(profile, "filament_cost", format!("{:.2}", cost));
+        set_dual(profile, "filament_cost", decimal(cost));
     }
 
     // Material identity fields. Bambu Studio profiles store these as
@@ -588,6 +686,55 @@ mod tests {
     }
 
     #[test]
+    fn saving_specs_writes_only_what_changed() {
+        let before = json!({
+            "name": "My own name @Bambu Lab H2D 0.4 nozzle",
+            "filament_vendor": ["Acme"],
+            "filament_type": ["PETG"],
+            "nozzle_temperature": ["245", "255"],
+            "nozzle_temperature_range_high": ["270", "270"],
+            "hot_plate_temp": ["60", "60"],
+            "hot_plate_temp_initial_layer": ["65", "65"],
+            "filament_max_volumetric_speed": ["0.5", "90", "1"],
+            "filament_flow_ratio": ["0.954", "1.05", "1"],
+            "filament_cost": ["20"],
+        });
+        let preset = || FilamentProfile::from_map(before.as_object().unwrap().clone());
+        let shown = extract_specs_from_profile(&preset());
+
+        let mut same = preset();
+        assert!(!apply_spec_edits(&mut same, &shown, Some(0.4)));
+        assert_eq!(same.raw(), preset().raw());
+
+        let mut edited = preset();
+        let mut specs = shown.clone();
+        specs.filament_cost = Some(24.5);
+        specs.nozzle_temperature = Some(250);
+        assert!(apply_spec_edits(&mut edited, &specs, Some(0.4)));
+        let mut expected = before.clone();
+        expected["filament_cost"] = json!(["24.5"]);
+        expected["nozzle_temperature"] = json!(["250", "255"]);
+        for key in before.as_object().unwrap().keys() {
+            assert_eq!(edited.raw()[key], expected[key], "{key}");
+        }
+
+        // A new flow is still kept within what the nozzle can melt, and a
+        // new brand renames the preset.
+        let mut fast = preset();
+        specs = shown.clone();
+        specs.max_volumetric_speed = Some(500.0);
+        specs.brand = "Other".into();
+        assert!(apply_spec_edits(&mut fast, &specs, Some(0.4)));
+        let cap = crate::profile::nozzle::max_volumetric_speed_cap(0.4);
+        assert_eq!(
+            fast.raw()["filament_max_volumetric_speed"],
+            json!([decimal(cap), "90", "1"])
+        );
+        assert!(fast.name().unwrap().starts_with("Other PETG"));
+        assert!(fast.name().unwrap().ends_with(" @Bambu Lab H2D 0.4 nozzle"));
+    }
+
+    #[test]
     fn compat_defaults_added_when_fields_absent() {
         let mut profile = FilamentProfile::from_map(serde_json::Map::new());
         apply_compat_defaults(&mut profile);
@@ -712,7 +859,8 @@ pub fn is_bambu_studio_running() -> bool {
 pub fn is_bambu_studio_running() -> bool {
     std::process::Command::new("pgrep")
         .arg("-x")
-        .arg("bambu-studio|BambuStudio")
+        // Bambu Studio names its main thread, and so its process, bambustu_main.
+        .arg("bambu-studio|BambuStudio|bambustu_main")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()

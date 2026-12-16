@@ -57,7 +57,14 @@ impl RuleEngine {
 
             for rule in applicable_rules {
                 for adj in &rule.adjustments {
-                    let current = current_values.get(&adj.parameter).copied().unwrap_or(0.0);
+                    let current = match (current_values.get(&adj.parameter), &adj.operation) {
+                        (Some(value), _) => *value,
+                        (None, Operation::Set) => 0.0,
+                        // Not in the preset, so the printer's own value is
+                        // used. A step up or down from an unknown value is a
+                        // guess: 3 °C less than nothing became 180 °C.
+                        (None, _) => continue,
+                    };
 
                     // Scale adjustment by severity (linear scaling)
                     let raw_delta = match adj.operation {

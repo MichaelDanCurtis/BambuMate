@@ -6,7 +6,7 @@ use tracing::{info, warn};
 use walkdir::WalkDir;
 
 use crate::profile::generator;
-use crate::profile::inheritance::resolve_inheritance;
+use crate::profile::inheritance::{resolve_inheritance, FILAMENT_VARIANT_KEYS};
 use crate::profile::paths::BambuPaths;
 use crate::profile::reader::{read_profile, read_profile_metadata};
 use crate::profile::registry::ProfileRegistry;
@@ -720,19 +720,30 @@ fn keep_field_shape(
     current: Option<&serde_json::Value>,
     new: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let (Some(serde_json::Value::Array(old)), serde_json::Value::String(text)) = (current, &new)
-    else {
+    let serde_json::Value::String(text) = &new else {
         return Ok(new);
     };
+    let repaired;
+    let old = match current {
+        Some(serde_json::Value::Array(old)) => old,
+        // Saved as plain text by an earlier version.
+        Some(old @ serde_json::Value::String(_)) if FILAMENT_VARIANT_KEYS.contains(&key) => {
+            repaired = vec![old.clone()];
+            &repaired
+        }
+        _ => return Ok(new),
+    };
+    let is_number = |p: &str| p == "nil" || p.trim_end_matches('%').parse::<f64>().is_ok();
+    let held_numbers = !old.is_empty() && old.iter().all(|v| v.as_str().is_some_and(is_number));
+    if text.trim().is_empty() && held_numbers {
+        return Err("Enter a value. Press Escape to keep the old one.".to_string());
+    }
     let parts: Vec<&str> = text
         .split(',')
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .collect();
-    let numeric = !parts.is_empty()
-        && parts
-            .iter()
-            .all(|p| *p == "nil" || p.trim_end_matches('%').parse::<f64>().is_ok());
+    let numeric = !parts.is_empty() && parts.iter().all(|p| is_number(p));
     let comma_in_number = text
         .as_bytes()
         .windows(3)
@@ -933,8 +944,8 @@ pub fn extract_specs_from_profile(
 
 /// Save edited FilamentSpecs back to an existing profile.
 ///
-/// Reads the profile, applies the specs overrides (same mapping as generate),
-/// and writes it back atomically. Returns the updated ProfileDetail.
+/// Writes only the specs that differ from the file's, with the same mapping as
+/// generate. Returns the updated ProfileDetail.
 #[tauri::command]
 pub fn save_profile_specs(
     path: String,
@@ -945,41 +956,17 @@ pub fn save_profile_specs(
 
     let mut profile = read_profile(file_path).map_err(|e| e.to_string())?;
 
-    // Apply specs to the existing profile (overwrites only the mapped fields)
-    generator::apply_specs_to_profile(&mut profile, &specs);
-
-    // The profile is already bound to a printer + nozzle, so re-apply the
-    // nozzle's physical limits: hand-edited specs describe the filament and can
-    // easily ask a small nozzle for a flow it cannot deliver.
+    // The preset is bound to a printer and nozzle: edited specs describe the
+    // filament and can easily ask a small nozzle for a flow it can't deliver.
     let nozzle_label = profile
         .compatible_printers()
         .and_then(|printers| printers.first().map(|p| p.to_string()))
         .or_else(|| profile.name().map(|n| n.to_string()))
         .unwrap_or_default();
-    if let Some(diameter) = crate::profile::nozzle::parse_nozzle_diameter(&nozzle_label) {
-        for adjustment in crate::profile::nozzle::apply_nozzle_limits(&mut profile, diameter) {
-            info!(
-                "Clamped {} for {}mm nozzle: {} -> {}",
-                adjustment.field, diameter, adjustment.from, adjustment.to
-            );
-        }
+    let diameter = crate::profile::nozzle::parse_nozzle_diameter(&nozzle_label);
+    if !generator::apply_spec_edits(&mut profile, &specs, diameter) {
+        return read_profile_command(path);
     }
-
-    // Recompose the full profile name from brand + material + serial, preserving @printer suffix
-    let existing_name = profile.name().unwrap_or("").to_string();
-    let printer_suffix = existing_name
-        .find(" @")
-        .map(|i| existing_name[i..].to_string())
-        .unwrap_or_default();
-    let new_name = if specs.serial.is_empty() {
-        format!("{} {}{}", specs.brand, specs.material, printer_suffix)
-    } else {
-        format!(
-            "{} {} {}{}",
-            specs.brand, specs.material, specs.serial, printer_suffix
-        )
-    };
-    profile.set_string("name", new_name);
 
     let outcome = write_profile_edit(&profile, file_path)
         .map_err(|e| format!("Failed to write profile: {}", e))?;
@@ -1592,6 +1579,12 @@ mod tests {
             json!(["A", "B 0.4 nozzle"])
         );
         assert_eq!(edit("compatible_printers", json!(["A"]), ""), json!([]));
+        // An earlier version saved this one as plain text.
+        assert_eq!(
+            edit("nozzle_temperature", json!("215"), "220"),
+            json!(["220"])
+        );
+        assert_eq!(edit("filament_notes", json!("old"), "new"), json!("new"));
         // A comma inside a single text value is part of it.
         assert_eq!(
             edit("filament_vendor", json!(["Acme"]), "Acme, Inc"),
@@ -1600,9 +1593,16 @@ mod tests {
     }
 
     #[test]
-    fn a_comma_inside_a_number_is_refused() {
+    fn a_number_is_never_emptied_or_split_by_a_decimal_comma() {
         use super::keep_field_shape;
         use serde_json::json;
+        let temps = json!(["220", "225"]);
+        assert!(keep_field_shape("nozzle_temperature", Some(&temps), json!(" ")).is_err());
+        let notes = json!(["old"]);
+        assert_eq!(
+            keep_field_shape("filament_notes", Some(&notes), json!("")),
+            Ok(json!([""]))
+        );
         for old in [json!(["0.95"]), json!(["0.95", "0.95"])] {
             let refused = keep_field_shape("filament_flow_ratio", Some(&old), json!("0,98"));
             assert!(refused.unwrap_err().contains("decimals with a point"));
