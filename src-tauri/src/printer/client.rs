@@ -414,13 +414,15 @@ pub struct TestOutcome {
 /// code and certificate; if no report arrives before `wait` it stays
 /// `Connected` with `got_report == false`.
 ///
-/// Also returns the full report it read, if any. The printer won't send
-/// another one for a while, so the live connection starts from this one.
+/// `on_full` gets the full report, if one comes, as soon as it is in. The
+/// printer won't send another one for a while, so the live connection starts
+/// from this one, and must have it before anything newer it hears itself.
 pub async fn test_connection(
     params: ClientParams,
     timing: Timing,
     wait: Duration,
-) -> (TestOutcome, Option<Vec<u8>>) {
+    mut on_full: impl FnMut(Vec<u8>),
+) -> TestOutcome {
     let full_report_expected =
         PushallGate::new(&params.serial, timing.pushall_interval).is_open(Instant::now());
     let (tx, mut rx) = mpsc::channel(64);
@@ -430,7 +432,6 @@ pub async fn test_connection(
         got_report: false,
         model: None,
     };
-    let mut full_report = None;
     let deadline = tokio::time::Instant::now() + wait;
     while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
         match ev {
@@ -450,7 +451,7 @@ pub async fn test_connection(
                     }
                     Ok(super::state::Report::Status { full, .. }) => {
                         if full {
-                            full_report = Some(bytes);
+                            on_full(bytes);
                         }
                         full || !full_report_expected
                     }
@@ -484,7 +485,7 @@ pub async fn test_connection(
         tracing::debug!("printer test connection did not close in time");
         task.abort();
     }
-    (outcome, full_report)
+    outcome
 }
 
 #[cfg(test)]
@@ -946,16 +947,26 @@ mod tests {
         let broker = FakeBroker::start(&ca.leaf(&serial), &serial, CODE, H2D_FULL)
             .await
             .with_version_reply(GET_VERSION_H2D);
-        let (out, report) = test_connection(
+        let mut reported = None;
+        let started = Instant::now();
+        let out = test_connection(
             params(&ca, &broker, &serial, CODE, None),
             fast(),
             Duration::from_secs(5),
+            |report| reported = Some((report, started.elapsed())),
         )
         .await;
+        let took = started.elapsed();
         assert_eq!(out.connection, ConnectionState::Connected);
         assert!(out.got_report);
         assert_eq!(out.model.as_deref(), Some("H2D"));
-        assert_eq!(report.as_deref(), Some(H2D_FULL.as_bytes()));
+        let (report, after) = reported.expect("a full report");
+        assert_eq!(report, H2D_FULL.as_bytes());
+        // Handed over at once, not after the wait for the version answer.
+        assert!(
+            took - after >= Duration::from_millis(400),
+            "{after:?} of {took:?}"
+        );
         // It said goodbye instead of just dropping the socket.
         eventually("the MQTT disconnect", || broker.disconnect_count() == 1).await;
     }
@@ -965,10 +976,11 @@ mod tests {
         let serial = unique_serial();
         let ca = TestCa::new("Test Printer CA");
         let broker = FakeBroker::start(&ca.leaf(&serial), &serial, CODE, H2D_FULL).await;
-        let (out, _) = test_connection(
+        let out = test_connection(
             params(&ca, &broker, &serial, "wrong", None),
             fast(),
             Duration::from_secs(5),
+            |_| {},
         )
         .await;
         assert_eq!(out.connection, ConnectionState::AuthFailed);
@@ -993,7 +1005,7 @@ mod tests {
             ..Timing::default()
         };
         let started = Instant::now();
-        let (out, _) = test_connection(p, timing, Duration::from_secs(5)).await;
+        let out = test_connection(p, timing, Duration::from_secs(5), |_| {}).await;
         assert_eq!(out.connection, ConnectionState::Unreachable);
         assert!(started.elapsed() < Duration::from_secs(10));
     }
@@ -1013,10 +1025,11 @@ mod tests {
         assert_eq!(pushall_count(&broker), 1);
         live.abort();
 
-        let (out, _) = test_connection(
+        let out = test_connection(
             params(&ca, &broker, &serial, CODE, None),
             fast(),
             Duration::from_secs(5),
+            |_| {},
         )
         .await;
         assert_eq!(pushall_count(&broker), 1, "no second pushall within 5 min");

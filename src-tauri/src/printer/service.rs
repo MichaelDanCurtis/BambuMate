@@ -670,18 +670,19 @@ impl PrinterService {
     /// between tries, and one it refused has stopped. Does nothing while
     /// connected, or if `params` isn't what the service connects with.
     pub fn reconnect(&self, params: ClientParams) {
-        let (config, key) = {
-            let live = self.inner.live.lock().unwrap();
-            let Some(config) = live.config.clone() else {
-                return;
-            };
-            let key = ConnKey::new(&config, &params);
-            if live.connection == ConnectionState::Connected || live.key.as_ref() != Some(&key) {
+        // Checked and changed under one lock: a Save or Remove at the same
+        // moment must not be undone.
+        let generation = {
+            let mut live = self.inner.live.lock().unwrap();
+            let key = live.config.as_ref().map(|c| ConnKey::new(c, &params));
+            if key.is_none() || live.key != key || live.connection == ConnectionState::Connected {
                 return;
             }
-            (config, key)
+            live.generation += 1;
+            live.set_connection(ConnectionState::Connecting);
+            live.generation
         };
-        let generation = self.configure(config, Some(key));
+        self.announce(&ConnectionState::Connecting);
         self.send(Command {
             generation,
             start: Some(params),
@@ -1406,6 +1407,17 @@ async fn sequence(
                     }
                 }
                 waiting.extend(command.done.take());
+                // Sent before the change that started this client, and only
+                // now received.
+                if running
+                    .as_ref()
+                    .is_some_and(|r| r.generation > command.generation)
+                {
+                    for done in waiting {
+                        let _ = done.send(());
+                    }
+                    continue;
+                }
                 restart_at = None;
                 if let Some(old) = running.take() {
                     old.retire().await;
@@ -2199,9 +2211,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rec = Arc::new(Recorder::default());
         let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let goes_away = Arc::new(tokio::sync::Notify::new());
         let runner: Runner = {
-            let runs = runs.clone();
+            let (runs, goes_away) = (runs.clone(), goes_away.clone());
             Arc::new(move |_params, events, _timing| {
+                let goes_away = goes_away.clone();
                 let first = runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                 Box::pin(async move {
                     let state = if first {
@@ -2211,6 +2225,9 @@ mod tests {
                     };
                     let _ = events.send(ClientEvent::Connection(state)).await;
                     if !first {
+                        goes_away.notified().await;
+                        let gone = ClientEvent::Connection(ConnectionState::Unreachable);
+                        let _ = events.send(gone).await;
                         std::future::pending::<()>().await;
                     }
                 })
@@ -2256,10 +2273,29 @@ mod tests {
         assert_eq!(svc.connection(), ConnectionState::AuthFailed);
         svc.reconnect(params.clone());
         wait_for(|| svc.connection() == ConnectionState::Connected).await;
-        svc.reconnect(params);
+        svc.reconnect(params.clone());
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // A start from before this one that only arrives now doesn't end it:
+        // what it reports still shows.
+        let (done, answered) = oneshot::channel();
+        svc.send(Command {
+            generation: 1,
+            start: Some(params.clone()),
+            done: Some(done),
+        });
+        answered.await.unwrap();
+        goes_away.notify_one();
+        wait_for(|| svc.connection() == ConnectionState::Unreachable).await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Once the printer is removed, a test that ends late starts nothing.
         svc.stop();
+        svc.reconnect(params);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(svc.connection(), ConnectionState::Disconnected);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
