@@ -707,13 +707,13 @@ pub fn delete_profile(path: String) -> Result<(), String> {
 
 /// `new` in the shape the field already has. The Profiles page edits a list
 /// as comma-separated text, so text typed over a list becomes a list again:
-/// Bambu Studio's preset fields are lists of strings, and a plain string
-/// there hides the value from everything that reads the preset.
+/// nearly every field of a Bambu Studio preset is a list of strings, and a
+/// plain string there hides the value from what reads the preset.
 ///
-/// Text splits on commas when that gives the same number of values as before,
-/// when every part is a number, or for the printer list; any other text is
-/// one value, so a comma inside a name survives. One value typed over a list
-/// of several sets them all, which keeps one value per nozzle variant.
+/// A list of numbers takes numbers, split on commas; one number typed over
+/// several sets them all, which keeps one value per nozzle variant. The
+/// printer list splits on commas too. Any other text is one value, commas
+/// and all, repeated where the list had several; see [`text_values`].
 ///
 /// A number with a comma inside, such as "0,98", is refused: it could be a
 /// decimal comma or two values, and guessing wrong would ruin a print.
@@ -745,6 +745,43 @@ fn is_variant_key(key: &str) -> bool {
     FILAMENT_VARIANT_KEYS.contains(&key) || FILAMENT_OVERRIDE_KEYS.contains(&key)
 }
 
+/// The fields that hold plain text in Bambu Studio's presets. All others
+/// hold a list.
+fn is_plain_text_key(key: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "base_id",
+        "description",
+        "filament_contact_safe",
+        "filament_emission_safe",
+        "filament_id",
+        "filament_idle_travel_cooling_enabled",
+        "filament_ingredients_safe",
+        "filament_notes",
+        "from",
+        "inherits",
+        "instantiation",
+        "is_custom_defined",
+        "name",
+        "renamed_from",
+        "setting_id",
+        "type",
+        "updated_time",
+        "user_id",
+        "version",
+    ];
+    KEYS.contains(&key) || key.ends_with("_condition")
+}
+
+/// The fields per nozzle variant that hold words; the others hold numbers.
+const VARIANT_TEXT_KEYS: &[&str] = &[
+    "filament_extruder_variant",
+    "filament_z_hop_types",
+    "volumetric_speed_coefficients",
+];
+
+/// The one list whose values have commas of their own, as in "0.5,1".
+const CURVE_KEY: &str = "filament_prime_tower_speed_factor_curve";
+
 /// Numbers and switches as the text Bambu Studio's presets hold.
 fn as_preset_text(value: serde_json::Value) -> serde_json::Value {
     match value {
@@ -755,6 +792,13 @@ fn as_preset_text(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
+fn comma_parts(text: &str) -> Vec<&str> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
 fn in_field_shape(
     key: &str,
     current: Option<&serde_json::Value>,
@@ -763,53 +807,79 @@ fn in_field_shape(
     let serde_json::Value::String(text) = &new else {
         return Ok(new);
     };
-    let repaired;
-    let old = match current {
-        Some(serde_json::Value::Array(old)) => old,
-        // Saved as plain text by an earlier version.
-        Some(old @ serde_json::Value::String(_)) if is_variant_key(key) => {
-            repaired = vec![old.clone()];
-            &repaired
+    let is_number = |p: &str| p.trim_end_matches('%').parse::<f64>().is_ok();
+    let is_value = |p: &str| p == "nil" || is_number(p);
+    let old: Vec<&str> = match current {
+        Some(serde_json::Value::Array(old)) => {
+            old.iter().map(|v| v.as_str().unwrap_or_default()).collect()
         }
-        None if is_variant_key(key) => {
-            repaired = Vec::new();
-            &repaired
+        _ if is_plain_text_key(key) => return Ok(new),
+        // Saved as plain text by an earlier version, as the page showed it.
+        Some(serde_json::Value::String(old)) => {
+            let parts = comma_parts(old);
+            if key != CURVE_KEY && parts.iter().all(|p| is_value(p)) {
+                parts
+            } else {
+                vec![old]
+            }
         }
-        _ => return Ok(new),
+        _ => Vec::new(),
     };
-    let is_number = |p: &str| p == "nil" || p.trim_end_matches('%').parse::<f64>().is_ok();
-    let held_numbers = !old.is_empty() && old.iter().all(|v| v.as_str().is_some_and(is_number));
-    if text.trim().is_empty() && held_numbers {
-        return Err("Enter a value. Press Escape to keep the old one.".to_string());
-    }
-    let parts: Vec<&str> = text
-        .split(',')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .collect();
-    let numeric = !parts.is_empty() && parts.iter().all(|p| is_number(p));
-    if held_numbers && !numeric {
-        return Err(format!("\"{text}\" isn't a number."));
-    }
-    let comma_in_number = text
-        .as_bytes()
-        .windows(3)
-        .any(|w| w[0].is_ascii_digit() && w[1] == b',' && w[2].is_ascii_digit());
-    if numeric && comma_in_number {
-        return Err(format!(
-            "\"{text}\" could be one value or several. Write decimals with a point (0.98) and put a space after a comma between values."
-        ));
-    }
-    let values: Vec<&str> = if key == "compatible_printers" {
+    let parts = comma_parts(text);
+    let values = if key == "compatible_printers" {
         parts
-    } else if parts.len() == 1 && old.len() > 1 {
-        vec![parts[0]; old.len()]
-    } else if numeric || parts.len() == old.len() {
-        parts
+    } else if key == CURVE_KEY || !old.iter().all(|v| is_value(v)) {
+        text_values(text.trim(), &old)
     } else {
-        vec![text.trim()]
+        if text.trim().is_empty() && !old.is_empty() {
+            return Err("Enter a value. Press Escape to keep the old one.".to_string());
+        }
+        if parts.is_empty() || !parts.iter().all(|p| is_value(p)) {
+            // "nil" or nothing doesn't say what the field is for.
+            let holds_numbers = old.iter().any(|v| is_number(v))
+                || (is_variant_key(key) && !VARIANT_TEXT_KEYS.contains(&key));
+            if holds_numbers {
+                return Err(format!("\"{text}\" isn't a number."));
+            }
+            text_values(text.trim(), &old)
+        } else {
+            let comma_in_number = text
+                .as_bytes()
+                .windows(3)
+                .any(|w| w[0].is_ascii_digit() && w[1] == b',' && w[2].is_ascii_digit());
+            if comma_in_number {
+                return Err(format!(
+                    "\"{text}\" could be one value or several. Write decimals with a point (0.98) and put a space after a comma between values."
+                ));
+            }
+            if parts.len() == 1 {
+                vec![parts[0]; old.len().max(1)]
+            } else {
+                parts
+            }
+        }
     };
     Ok(serde_json::Value::from(values))
+}
+
+/// `text` for a list that held the texts `old`. It is one value, repeated
+/// where the list had several, unless it reads as the page shows a list:
+/// the same value as often as the list was long, or, where the old values
+/// differed, one for each of them.
+fn text_values<'a>(text: &'a str, old: &[&str]) -> Vec<&'a str> {
+    let count = old.len().max(1);
+    let shown: Vec<&str> = text.split(", ").collect();
+    if count > 1 && shown.len().is_multiple_of(count) {
+        let size = shown.len() / count;
+        if shown.chunks(size).all(|chunk| chunk == &shown[..size]) {
+            let one = shown[..size].iter().map(|part| part.len()).sum::<usize>() + 2 * (size - 1);
+            return vec![&text[..one]; count];
+        }
+        if size == 1 && old.iter().any(|v| *v != old[0]) {
+            return shown;
+        }
+    }
+    vec![text; count]
 }
 
 /// Update a single field in a profile and write it back atomically.
@@ -991,11 +1061,12 @@ pub fn extract_specs_from_profile(
 
 /// Save edited FilamentSpecs back to an existing profile.
 ///
-/// Writes only the specs that differ from the file's, with the same mapping as
-/// generate. Returns the updated ProfileDetail.
+/// Writes only the specs that differ from `opened`, the ones the form was
+/// filled with. Returns the updated ProfileDetail.
 #[tauri::command]
 pub fn save_profile_specs(
     path: String,
+    opened: crate::scraper::types::FilamentSpecs,
     specs: crate::scraper::types::FilamentSpecs,
 ) -> Result<ProfileDetail, String> {
     let file_path = std::path::Path::new(&path);
@@ -1011,7 +1082,7 @@ pub fn save_profile_specs(
         .or_else(|| profile.name().map(|n| n.to_string()))
         .unwrap_or_default();
     let diameter = crate::profile::nozzle::parse_nozzle_diameter(&nozzle_label);
-    if !generator::apply_spec_edits(&mut profile, &specs, diameter) {
+    if !generator::apply_spec_edits(&mut profile, &opened, &specs, diameter) {
         return read_profile_command(path);
     }
 
@@ -1640,6 +1711,81 @@ mod tests {
     }
 
     #[test]
+    fn text_with_commas_stays_whole() {
+        use super::keep_field_shape;
+        use serde_json::json;
+        let edit = |key: &str, old: serde_json::Value, text: &str| {
+            keep_field_shape(key, Some(&old), json!(text)).unwrap()
+        };
+        let vendors = json!(["Acme", "Acme"]);
+        for (typed, saved) in [
+            ("Acme, Inc", "Acme, Inc"),
+            ("Other", "Other"),
+            ("Other, Other", "Other"),
+            ("Acme, Inc, Acme, Inc", "Acme, Inc"),
+        ] {
+            let got = edit("filament_vendor", vendors.clone(), typed);
+            assert_eq!(got, json!([saved, saved]), "{typed}");
+        }
+        assert_eq!(
+            edit("filament_extruder_variant", json!(["A", "B"]), "C, D"),
+            json!(["C", "D"])
+        );
+        // One value with commas of its own, whatever the list held.
+        let curve = "filament_prime_tower_speed_factor_curve";
+        for old in [json!([""]), json!(["0.5,1"]), json!("0.5,1")] {
+            assert_eq!(edit(curve, old, "0.28,0.35,0.7"), json!(["0.28,0.35,0.7"]));
+        }
+        // A "nil" makes a field neither a number field nor a text field.
+        let nil = json!(["nil", "nil"]);
+        let refused = keep_field_shape("filament_retraction_length", Some(&nil), json!("hot"));
+        assert!(refused.unwrap_err().contains("isn't a number"));
+        assert_eq!(
+            edit("filament_z_hop_types", json!(["nil", "nil"]), "Spiral Lift"),
+            json!(["Spiral Lift", "Spiral Lift"])
+        );
+    }
+
+    #[test]
+    fn a_list_field_saved_as_text_becomes_a_list_again() {
+        use super::keep_field_shape;
+        use serde_json::json;
+        let edit = |key: &str, old: Option<serde_json::Value>, new: serde_json::Value| {
+            keep_field_shape(key, old.as_ref(), new).unwrap()
+        };
+        for (old, new, saved) in [
+            (Some(json!("60")), json!("65"), json!(["65"])),
+            (Some(json!("60, 60")), json!("65"), json!(["65", "65"])),
+            (Some(json!("60, 60")), json!("65, 70"), json!(["65", "70"])),
+            (None, json!(60), json!(["60"])),
+        ] {
+            assert_eq!(edit("hot_plate_temp", old, new), saved);
+        }
+        assert_eq!(
+            edit("compatible_printers", Some(json!("A, B")), json!("A, C")),
+            json!(["A", "C"])
+        );
+        assert_eq!(
+            edit("filament_type", Some(json!("PLA")), json!("PETG")),
+            json!(["PETG"])
+        );
+        // These are plain text in every preset.
+        for key in [
+            "name",
+            "inherits",
+            "filament_notes",
+            "compatible_printers_condition",
+        ] {
+            assert_eq!(edit(key, None, json!("a, b")), json!("a, b"), "{key}");
+            assert_eq!(
+                edit(key, Some(json!("x")), json!("1, 2")),
+                json!("1, 2"),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
     fn nothing_is_saved_that_makes_bambu_studio_drop_the_preset() {
         use super::keep_field_shape;
         use serde_json::json;
@@ -1698,7 +1844,7 @@ mod tests {
         );
         assert_eq!(
             keep_field_shape("new_key", None, json!("1")),
-            Ok(json!("1"))
+            Ok(json!(["1"]))
         );
         assert_eq!(
             keep_field_shape("nozzle_temperature", Some(&json!(["1"])), json!(["2", "3"])),

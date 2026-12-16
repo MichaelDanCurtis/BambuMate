@@ -82,17 +82,15 @@ impl RuleEngine {
 
                     let new_value = current + raw_delta;
 
-                    // Clamp to material-safe range, but never past the current
-                    // value: some presets sit outside the range on purpose
-                    // (foaming PLA has a flow of 0.6), and pulling them into it
-                    // would turn "less" into "more".
-                    let (clamped_value, was_clamped) =
-                        self.clamp_to_safe_range(&adj.parameter, new_value, material);
-                    let clamped_value = match adj.operation {
-                        Operation::Increase => clamped_value.max(current),
-                        Operation::Decrease => clamped_value.min(current),
-                        Operation::Set => clamped_value,
+                    // Clamp to material-safe range. Some presets sit outside it
+                    // on purpose (foaming PLA has a flow of 0.6): a step from
+                    // there stays a step, instead of a jump to the range's edge.
+                    let reach = match adj.operation {
+                        Operation::Increase | Operation::Decrease => current,
+                        Operation::Set => new_value,
                     };
+                    let (clamped_value, was_clamped) =
+                        self.clamp_to_safe_range(&adj.parameter, new_value, reach, material);
                     if was_clamped && clamped_value == current {
                         continue;
                     }
@@ -122,10 +120,17 @@ impl RuleEngine {
         }
     }
 
-    /// Clamp a value to material-safe operating range.
+    /// Clamp a value to material-safe operating range, widened to take in
+    /// `reach`.
     ///
     /// Returns (clamped_value, was_clamped).
-    fn clamp_to_safe_range(&self, param: &str, value: f32, material: &MaterialType) -> (f32, bool) {
+    fn clamp_to_safe_range(
+        &self,
+        param: &str,
+        value: f32,
+        reach: f32,
+        material: &MaterialType,
+    ) -> (f32, bool) {
         let constraints = constraints_for_material(material);
 
         let (min, max): (f32, f32) = match param {
@@ -144,6 +149,7 @@ impl RuleEngine {
             "pressure_advance" => (0.0, 0.1),
             _ => return (value, false), // No constraints for unknown params
         };
+        let (min, max) = (min.min(reach), max.max(reach));
 
         if value < min {
             (min, true)
@@ -307,6 +313,24 @@ mod tests {
         };
         assert_eq!(hotter(240.0), [0.0; 0], "hotter must not become colder");
         assert!(hotter(210.0)[0] > 210.0);
+
+        // Nor further than the rule's own step.
+        let more = advice(
+            "under_extrusion",
+            0.6,
+            "filament_flow_ratio",
+            0.6,
+            MaterialType::PLA,
+        );
+        assert!(!more.is_empty() && more.iter().all(|flow| (0.6..0.65).contains(flow)));
+        let cooler = advice(
+            "stringing",
+            0.8,
+            "nozzle_temperature",
+            245.0,
+            MaterialType::PLA,
+        );
+        assert!(!cooler.is_empty() && cooler.iter().all(|t| (236.0..245.0).contains(t)));
     }
 
     #[test]

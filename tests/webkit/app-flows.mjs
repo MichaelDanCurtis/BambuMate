@@ -1177,7 +1177,7 @@ async function driveApp(browserType, engine, baseUrl) {
     await page.locator(".profile-list-item", { hasText: "Renamed PLA" }).waitFor({ state: "detached", timeout: 5000 });
   });
 
-  await step(run, page, "saving edited specs sends the other values back as they were", async () => {
+  await step(run, page, "saving edited specs sends what the form opened with, and the other values as they were", async () => {
     const specs = {
       ...FIXTURES.extract_specs_from_profile,
       max_volumetric_speed: 0.55,
@@ -1199,8 +1199,9 @@ async function driveApp(browserType, engine, baseUrl) {
         const before = (await callsOf("save_profile_specs")).length;
         await page.click('.specs-editor button:has-text("Save Changes")');
         await page.waitForFunction((n) => window.__ipc.calls.filter((c) => c.cmd === "save_profile_specs").length > n, before, { timeout: 5000 });
-        const sent = (await callsOf("save_profile_specs")).at(-1).args.specs;
+        const { specs: sent, opened } = (await callsOf("save_profile_specs")).at(-1).args;
         const near = (a, b) => Math.abs(a - b) < 1e-5;
+        if (opened.cool_plate_temp !== 35 || !near(opened.filament_flow_ratio, 0.954)) throw new Error(`opened with ${JSON.stringify(opened)}`);
         if (!near(sent.filament_cost, 24.5)) throw new Error(`cost ${sent.filament_cost}`);
         if (!near(sent.max_volumetric_speed, 0.55)) throw new Error(`volumetric speed rounded to ${sent.max_volumetric_speed}`);
         if (!near(sent.filament_flow_ratio, 0.954)) throw new Error(`flow rounded to ${sent.filament_flow_ratio}`);
@@ -1222,6 +1223,54 @@ async function driveApp(browserType, engine, baseUrl) {
     );
     await page.evaluate(() => window.__emit("agent://ui", { action: "refresh", what: "profiles" }));
     await page.waitForFunction(() => document.querySelector(".pm-detail-head .nd-hero-number")?.textContent.trim() === "220°", null, { timeout: 5000 });
+  });
+
+  await step(run, page, "a change by the agent waits for an open edit, then shows", async () => {
+    const path = FIXTURES.list_profiles[0].path;
+    const nozzle = () => page.locator(".pm-detail-head .nd-hero-number").textContent().then((t) => t.trim());
+    const shows = (value) =>
+      page.waitForFunction((v) => document.querySelector(".pm-detail-head .nd-hero-number")?.textContent.trim() === v, value, { timeout: 5000 });
+    // Returns once the page has asked for the open preset again.
+    const agentWrites = async () => {
+      const before = (await callsOf("read_profile_command")).length;
+      await page.evaluate((p) => window.__emit("agent://ui", { action: "navigate", route: "/profiles", profile_path: p }), path);
+      await page.waitForFunction((n) => window.__ipc.calls.filter((c) => c.cmd === "read_profile_command").length > n, before, { timeout: 5000 });
+      await page.waitForTimeout(150);
+    };
+    const changed = (temp) => ({
+      ...FIXTURES.read_profile_command,
+      nozzle_temperature: [temp, temp],
+      raw_json: JSON.stringify({ name: "Polymaker PolyLite PLA", nozzle_temperature: [temp, temp] }),
+    });
+
+    await withFixtures({ read_profile_command: changed("231"), extract_specs_from_profile: FIXTURES.extract_specs_from_profile }, async () => {
+      await page.click('.pm-actions button:has-text("Edit specs")');
+      const cost = page.locator('.specs-editor .spec-field:has(.spec-field-label:text-is("Cost")) input');
+      await cost.fill("31");
+      await agentWrites();
+      if ((await cost.inputValue()) !== "31") throw new Error("the form was redrawn");
+      await page.click('.specs-editor button:has-text("Cancel")');
+      await shows("231°");
+    });
+
+    await withFixtures({ read_profile_command: changed("232") }, async () => {
+      await page.click('.pm-actions button:has-text("Duplicate")');
+      const name = page.locator(".duplicate-input-row input");
+      await name.fill("Cop");
+      await agentWrites();
+      await page.keyboard.type("y");
+      if ((await name.inputValue()) !== "Copy") throw new Error(`typed into "${await name.inputValue()}"`);
+      if ((await nozzle()) !== "231°") throw new Error("redrawn while typing");
+      await page.keyboard.press("Escape");
+      await shows("232°");
+
+      // The same values again: nothing is redrawn.
+      await page.evaluate(() => (document.querySelector("table.profile-fields").dataset.kept = "1"));
+      await agentWrites();
+      if ((await page.locator('table.profile-fields[data-kept="1"]').count()) !== 1) throw new Error("redrawn for the same values");
+    });
+    await page.evaluate(() => window.__emit("agent://ui", { action: "refresh", what: "profiles" }));
+    await shows("220°");
   });
 
   await step(run, page, "a profile's Calibrate link carries its exact path and opens the tab on it", async () => {

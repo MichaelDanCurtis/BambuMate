@@ -1137,7 +1137,7 @@ pub async fn generate_specs_from_ai(filament_name: &str) -> Result<FilamentSpecs
 // -- Profile detail types matching backend --
 
 /// Detailed info for a single profile.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ProfileDetail {
     pub name: Option<String>,
     pub filament_type: Option<String>,
@@ -1152,7 +1152,7 @@ pub struct ProfileDetail {
 }
 
 /// Metadata from a .info companion file.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ProfileMetadataInfo {
     pub sync_info: String,
     pub user_id: String,
@@ -1266,6 +1266,7 @@ struct ExtractSpecsArgs {
 #[serde(rename_all = "camelCase")]
 struct SaveProfileSpecsArgs {
     path: String,
+    opened: FilamentSpecs,
     specs: FilamentSpecs,
 }
 
@@ -1283,13 +1284,16 @@ pub async fn extract_specs_from_profile(path: &str) -> Result<FilamentSpecs, Str
     serde_wasm_bindgen::from_value(result).map_err(|e| e.to_string())
 }
 
-/// Save edited FilamentSpecs back to an existing profile.
+/// Save edited FilamentSpecs back to an existing profile. Only what differs
+/// from `opened`, the specs the form was filled with, is written.
 pub async fn save_profile_specs(
     path: &str,
+    opened: &FilamentSpecs,
     specs: &FilamentSpecs,
 ) -> Result<ProfileDetail, String> {
     let args = serde_wasm_bindgen::to_value(&SaveProfileSpecsArgs {
         path: path.to_string(),
+        opened: opened.clone(),
         specs: specs.clone(),
     })
     .map_err(|e| e.to_string())?;

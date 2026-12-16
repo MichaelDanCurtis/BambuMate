@@ -104,6 +104,47 @@ pub fn ProfileManagementPage() -> impl IntoView {
             .unwrap_or(false)
     };
 
+    // Whether the user is in the middle of something a redraw would undo.
+    let editing = Memo::new(move |_| {
+        editing_field.with(Option::is_some) || show_specs_editor.get() || show_duplicate_input.get()
+    });
+    // New values arrived meanwhile: they are read again after the edit.
+    let missed_refresh = RwSignal::new(false);
+
+    // Shows the open profile's current values.
+    let reread_open = move || {
+        let Some(path) = selected_path.get_untracked() else {
+            return;
+        };
+        spawn_local(async move {
+            let answer = commands::read_profile(&path).await;
+            if !still_open(&path) {
+                return;
+            }
+            if editing.try_get_untracked().unwrap_or(true) {
+                missed_refresh.try_set(true);
+                return;
+            }
+            let (detail, error) = match answer {
+                Ok(detail) => (Some(detail), None),
+                Err(e) => (selected_detail.get_untracked(), Some(e)),
+            };
+            // Setting a signal redraws the panel, also to the same value.
+            if selected_detail.with_untracked(|shown| *shown != detail) {
+                set_selected_detail.set(detail);
+            }
+            if detail_error.with_untracked(|shown| *shown != error) {
+                set_detail_error.set(error);
+            }
+        });
+    };
+    Effect::new(move |_| {
+        if missed_refresh.get() && !editing.get() {
+            missed_refresh.set(false);
+            reread_open();
+        }
+    });
+
     // Load profiles on mount. A later reload keeps the page as it is (open
     // edits, scroll) until the new list is in: `is_loading` starts true.
     let load_profiles = move || {
@@ -134,28 +175,8 @@ pub fn ProfileManagementPage() -> impl IntoView {
         if earlier.is_none() {
             return;
         }
-        // It may have written the open one: show its new values, unless the
-        // user is in the middle of an edit.
-        let Some(path) = selected_path.get_untracked() else {
-            return;
-        };
-        spawn_local(async move {
-            let answer = commands::read_profile(&path).await;
-            let editing = editing_field
-                .try_with_untracked(Option::is_some)
-                .unwrap_or(true)
-                || show_specs_editor.try_get_untracked().unwrap_or(true);
-            if editing || !still_open(&path) {
-                return;
-            }
-            match answer {
-                Ok(detail) => {
-                    set_selected_detail.set(Some(detail));
-                    set_detail_error.set(None);
-                }
-                Err(e) => set_detail_error.set(Some(e)),
-            }
-        });
+        // It may have written the open one.
+        reread_open();
     });
 
     // Select a profile
@@ -171,6 +192,7 @@ pub fn ProfileManagementPage() -> impl IntoView {
         set_show_duplicate_input.set(false);
         set_show_specs_editor.set(false);
         set_editor_specs.set(None);
+        missed_refresh.set(false);
 
         spawn_local(async move {
             let answer = commands::read_profile(&path).await;
@@ -320,10 +342,14 @@ pub fn ProfileManagementPage() -> impl IntoView {
             Some(p) => p,
             None => return,
         };
+        // What the form was filled with: only what differs is written.
+        let Some(opened) = editor_specs.get_untracked() else {
+            return;
+        };
         set_action_error.set(None);
 
         spawn_local(async move {
-            match commands::save_profile_specs(&path, &specs).await {
+            match commands::save_profile_specs(&path, &opened, &specs).await {
                 Ok(detail) => {
                     if still_open(&path) {
                         set_selected_detail.set(Some(detail));

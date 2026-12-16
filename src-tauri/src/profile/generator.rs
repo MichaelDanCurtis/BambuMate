@@ -158,28 +158,46 @@ pub(crate) fn with_first_value(
 }
 
 /// Writes the specs the user changed in an existing preset, and nothing
-/// else: the form shows one rounded value for a field that may hold several,
-/// so writing back what it merely displays would lose the rest.
+/// else. `opened` is what the form was filled with: the preset may have been
+/// changed since, by the agent or by Bambu Studio, and a field the user left
+/// alone must not undo that. The form also shows one rounded value for a
+/// field that may hold several, so writing back what it merely displays would
+/// lose the rest.
 ///
-/// A new flow is kept within what a nozzle of `nozzle_diameter` can melt.
-/// Returns whether anything changed.
+/// A field that was emptied is left as it is. A new flow is kept within what
+/// a nozzle of `nozzle_diameter` can melt. Returns whether anything changed.
 pub fn apply_spec_edits(
     profile: &mut FilamentProfile,
+    opened: &FilamentSpecs,
     edited: &FilamentSpecs,
     nozzle_diameter: Option<f32>,
 ) -> bool {
-    let shown = extract_specs_from_profile(profile);
-    let written = |specs: &FilamentSpecs| {
-        let mut fields = FilamentProfile::from_map(serde_json::Map::new());
-        apply_specs_to_profile(&mut fields, specs);
-        fields
-    };
-    let before = written(&shown);
-    let mut after = written(edited);
-    let flow = "filament_max_volumetric_speed";
-    if let Some(diameter) = nozzle_diameter {
-        if after.raw().get(flow) != before.raw().get(flow) {
-            for cut in crate::profile::nozzle::apply_nozzle_limits(&mut after, diameter) {
+    // Bed Min and Bed Max have no field of their own: they are filled from
+    // these two plates, so a new one is meant for its plate.
+    let mut edited = edited.clone();
+    if edited.bed_temp_min != opened.bed_temp_min
+        && edited.cool_plate_temp == opened.cool_plate_temp
+    {
+        edited.cool_plate_temp = edited.bed_temp_min;
+        edited.cool_plate_temp_initial_layer = edited.bed_temp_min;
+    }
+    if edited.bed_temp_max != opened.bed_temp_max && edited.hot_plate_temp == opened.hot_plate_temp
+    {
+        edited.hot_plate_temp = edited.bed_temp_max;
+        edited.hot_plate_temp_initial_layer = edited.bed_temp_max;
+    }
+
+    let mut changed = false;
+    for (key, new) in edited_fields(opened, &edited) {
+        let mut field = FilamentProfile::from_map(serde_json::Map::new());
+        let count = if matches!(key, "filament_type" | "filament_vendor") {
+            1
+        } else {
+            2
+        };
+        field.set_string_array(key, vec![new; count]);
+        if let Some(diameter) = nozzle_diameter {
+            for cut in crate::profile::nozzle::apply_nozzle_limits(&mut field, diameter) {
                 tracing::info!(
                     "Clamped {} for {}mm nozzle: {} -> {}",
                     cut.field,
@@ -189,26 +207,28 @@ pub fn apply_spec_edits(
                 );
             }
         }
-    }
-
-    let mut changed = false;
-    for (key, value) in after.raw() {
-        if before.raw().get(key) == Some(value) {
-            continue;
-        }
         let current = profile.raw().get(key);
-        let value = match (current, after.get_first_array_value(key)) {
+        let value = match (current, field.get_first_array_value(key)) {
             (Some(serde_json::Value::Array(_)), Some(new)) => with_first_value(current, None, new),
-            _ => value.clone(),
+            _ => field.raw()[key].clone(),
         };
-        profile.raw_mut().insert(key.clone(), value);
-        changed = true;
+        if current != Some(&value) {
+            profile.raw_mut().insert(key.to_string(), value);
+            changed = true;
+        }
     }
 
-    // Recompose the full name, preserving the " @printer" suffix.
-    if (&edited.brand, &edited.material, &edited.serial)
-        != (&shown.brand, &shown.material, &shown.serial)
-    {
+    // Recompose the full name, preserving the " @printer" suffix. A preset
+    // that leaves its brand or material to its parent has no such name.
+    let identity = |specs: &FilamentSpecs| {
+        (
+            specs.brand.clone(),
+            specs.material.clone(),
+            specs.serial.clone(),
+        )
+    };
+    let named = !edited.brand.trim().is_empty() && !edited.material.trim().is_empty();
+    if named && identity(&edited) != identity(opened) {
         let name = profile.name().unwrap_or("");
         let suffix = name.find(" @").map_or("", |i| &name[i..]);
         let serial = if edited.serial.is_empty() {
@@ -221,6 +241,65 @@ pub fn apply_spec_edits(
         changed = true;
     }
     changed
+}
+
+/// The preset fields whose spec differs between `opened` and `edited`, with
+/// their new values. Unlike [`apply_specs_to_profile`] it derives nothing:
+/// a new nozzle temperature says nothing about the first layer's.
+fn edited_fields(opened: &FilamentSpecs, edited: &FilamentSpecs) -> Vec<(&'static str, String)> {
+    fn text<T: ToString>(value: Option<T>) -> Option<String> {
+        value.map(|v| v.to_string())
+    }
+    fn filled(value: &str) -> Option<String> {
+        Some(value.to_string()).filter(|v| !v.trim().is_empty())
+    }
+    macro_rules! fields {
+        ($($key:literal: $read:expr;)*) => {
+            [$(($key, {
+                let read: fn(&FilamentSpecs) -> Option<String> = $read;
+                read
+            })),*]
+        };
+    }
+    fields! {
+        "filament_vendor": |s| filled(&s.brand);
+        "filament_type": |s| filled(&s.material);
+        "nozzle_temperature": |s| text(s.nozzle_temperature);
+        "nozzle_temperature_initial_layer": |s| text(s.nozzle_temperature_initial_layer);
+        "nozzle_temperature_range_high": |s| text(s.nozzle_temp_max.map(|t| t + 20));
+        "nozzle_temperature_range_low": |s| text(s.nozzle_temp_min);
+        "hot_plate_temp": |s| text(s.hot_plate_temp);
+        "hot_plate_temp_initial_layer": |s| text(s.hot_plate_temp_initial_layer);
+        "cool_plate_temp": |s| text(s.cool_plate_temp);
+        "cool_plate_temp_initial_layer": |s| text(s.cool_plate_temp_initial_layer);
+        "eng_plate_temp": |s| text(s.eng_plate_temp);
+        "eng_plate_temp_initial_layer": |s| text(s.eng_plate_temp_initial_layer);
+        "textured_plate_temp": |s| text(s.textured_plate_temp);
+        "textured_plate_temp_initial_layer": |s| text(s.textured_plate_temp_initial_layer);
+        "filament_max_volumetric_speed": |s| s.max_volumetric_speed.map(decimal);
+        "filament_flow_ratio": |s| s.filament_flow_ratio.map(decimal);
+        "pressure_advance": |s| s.pressure_advance.map(decimal);
+        "fan_max_speed": |s| text(s.fan_max_speed);
+        "fan_min_speed": |s| text(s.fan_min_speed);
+        "overhang_fan_speed": |s| text(s.overhang_fan_speed);
+        "close_fan_the_first_x_layers": |s| text(s.close_fan_the_first_x_layers);
+        "additional_cooling_fan_speed": |s| text(s.additional_cooling_fan_speed);
+        "slow_down_layer_time": |s| text(s.slow_down_layer_time);
+        "slow_down_min_speed": |s| text(s.slow_down_min_speed);
+        "filament_retraction_length": |s| s.retraction_distance_mm.map(decimal);
+        "filament_retraction_speed": |s| text(s.retraction_speed_mm_s);
+        "filament_deretraction_speed": |s| text(s.deretraction_speed_mm_s);
+        "filament_bridge_speed": |s| text(s.bridge_speed);
+        "filament_density": |s| s.density_g_cm3.map(decimal);
+        "temperature_vitrification": |s| text(s.temperature_vitrification);
+        "filament_cost": |s| s.filament_cost.map(decimal);
+    }
+    .into_iter()
+    .filter_map(|(key, read)| {
+        let new = read(edited)?;
+        (read(opened).as_ref() != Some(&new)).then_some((key, new))
+    })
+    .collect()
 }
 
 /// Apply scraped filament specs to a profile, overriding the base profile values.
@@ -703,20 +782,48 @@ mod tests {
         let shown = extract_specs_from_profile(&preset());
 
         let mut same = preset();
-        assert!(!apply_spec_edits(&mut same, &shown, Some(0.4)));
+        assert!(!apply_spec_edits(&mut same, &shown, &shown, Some(0.4)));
         assert_eq!(same.raw(), preset().raw());
 
         let mut edited = preset();
         let mut specs = shown.clone();
         specs.filament_cost = Some(24.5);
         specs.nozzle_temperature = Some(250);
-        assert!(apply_spec_edits(&mut edited, &specs, Some(0.4)));
+        assert!(apply_spec_edits(&mut edited, &shown, &specs, Some(0.4)));
         let mut expected = before.clone();
         expected["filament_cost"] = json!(["24.5"]);
         expected["nozzle_temperature"] = json!(["250", "255"]);
-        for key in before.as_object().unwrap().keys() {
-            assert_eq!(edited.raw()[key], expected[key], "{key}");
+        // Nothing is added either, such as a first-layer temperature.
+        assert_eq!(edited.raw(), expected.as_object().unwrap());
+
+        // Emptied fields are left as they are.
+        let mut cleared = preset();
+        specs = shown.clone();
+        specs.hot_plate_temp = None;
+        specs.hot_plate_temp_initial_layer = None;
+        specs.material = String::new();
+        assert!(!apply_spec_edits(&mut cleared, &shown, &specs, Some(0.4)));
+        assert_eq!(cleared.raw(), preset().raw());
+
+        // A new Bed Max is the hot plate's, also on its first layer.
+        let mut hotter = preset();
+        specs = shown.clone();
+        specs.bed_temp_max = Some(95);
+        assert!(apply_spec_edits(&mut hotter, &shown, &specs, Some(0.4)));
+        for key in ["hot_plate_temp", "hot_plate_temp_initial_layer"] {
+            assert_eq!(hotter.get_first_array_value(key), Some("95"), "{key}");
         }
+
+        // What was changed while the form was open stays.
+        let mut meanwhile = preset();
+        meanwhile
+            .raw_mut()
+            .insert("nozzle_temperature".into(), json!(["231", "231"]));
+        specs = shown.clone();
+        specs.filament_cost = Some(24.5);
+        assert!(apply_spec_edits(&mut meanwhile, &shown, &specs, Some(0.4)));
+        assert_eq!(meanwhile.raw()["nozzle_temperature"], json!(["231", "231"]));
+        assert_eq!(meanwhile.raw()["filament_cost"], json!(["24.5"]));
 
         // A new flow is still kept within what the nozzle can melt, and a
         // new brand renames the preset.
@@ -724,7 +831,7 @@ mod tests {
         specs = shown.clone();
         specs.max_volumetric_speed = Some(500.0);
         specs.brand = "Other".into();
-        assert!(apply_spec_edits(&mut fast, &specs, Some(0.4)));
+        assert!(apply_spec_edits(&mut fast, &shown, &specs, Some(0.4)));
         let cap = crate::profile::nozzle::max_volumetric_speed_cap(0.4);
         assert_eq!(
             fast.raw()["filament_max_volumetric_speed"],
