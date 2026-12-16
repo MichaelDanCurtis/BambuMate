@@ -432,7 +432,7 @@ pub async fn set_preference(key: &str, value: &str) -> Result<(), String> {
 // -- Filament search and profile generation types --
 
 /// Filament specifications from scraping/extraction.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct FilamentSpecs {
     pub serial: String,
     pub brand: String,

@@ -87,15 +87,26 @@ pub fn ProfileManagementPage() -> impl IntoView {
     // Inline edit state
     let (editing_field, set_editing_field) = signal::<Option<String>>(None);
     let (edit_value, set_edit_value) = signal(String::new());
+    // The text the edit started from: leaving the field unchanged saves
+    // nothing.
+    let edit_start = StoredValue::new(String::new());
 
     // Specs editor state
     let (show_specs_editor, set_show_specs_editor) = signal(false);
     let (editor_specs, set_editor_specs) = signal::<Option<FilamentSpecs>>(None);
     let (specs_loading, set_specs_loading) = signal(false);
 
-    // Load profiles on mount
+    // Whether `path` is still the open profile. An answer for another one is
+    // dropped, so a slow read can't show one profile under another's name.
+    let still_open = move |path: &str| {
+        selected_path
+            .try_with_untracked(|p| p.as_deref() == Some(path))
+            .unwrap_or(false)
+    };
+
+    // Load profiles on mount. A later reload keeps the page as it is (open
+    // edits, scroll) until the new list is in: `is_loading` starts true.
     let load_profiles = move || {
-        set_is_loading.set(true);
         spawn_local(async move {
             match commands::list_profiles().await {
                 Ok(list) => {
@@ -114,12 +125,34 @@ pub fn ProfileManagementPage() -> impl IntoView {
     };
 
     let agent_refresh = use_context::<crate::agent::drawer::AgentRefresh>();
-    Effect::new(move |_| {
+    Effect::new(move |earlier: Option<()>| {
         // Re-run when the agent writes a profile.
         if let Some(r) = agent_refresh {
             r.0.track();
         }
         load_profiles();
+        if earlier.is_none() {
+            return;
+        }
+        // It may have written the open one: show its new values, unless the
+        // user is in the middle of an edit.
+        let Some(path) = selected_path.get_untracked() else {
+            return;
+        };
+        spawn_local(async move {
+            let answer = commands::read_profile(&path).await;
+            let editing = editing_field
+                .try_with_untracked(Option::is_some)
+                .unwrap_or(true)
+                || show_specs_editor.try_get_untracked().unwrap_or(true);
+            if editing || !still_open(&path) {
+                return;
+            }
+            match answer {
+                Ok(detail) => set_selected_detail.set(Some(detail)),
+                Err(e) => set_detail_error.set(Some(e)),
+            }
+        });
     });
 
     // Select a profile
@@ -137,7 +170,11 @@ pub fn ProfileManagementPage() -> impl IntoView {
         set_editor_specs.set(None);
 
         spawn_local(async move {
-            match commands::read_profile(&path).await {
+            let answer = commands::read_profile(&path).await;
+            if !still_open(&path) {
+                return;
+            }
+            match answer {
                 Ok(detail) => {
                     set_selected_detail.set(Some(detail));
                     set_detail_error.set(None);
@@ -160,8 +197,10 @@ pub fn ProfileManagementPage() -> impl IntoView {
             match commands::delete_profile(&path).await {
                 Ok(()) => {
                     set_action_success.set(Some("Profile deleted".to_string()));
-                    set_selected_path.set(None);
-                    set_selected_detail.set(None);
+                    if still_open(&path) {
+                        set_selected_path.set(None);
+                        set_selected_detail.set(None);
+                    }
                     if let Ok(list) = commands::list_profiles().await {
                         set_profiles.set(list);
                     }
@@ -213,6 +252,9 @@ pub fn ProfileManagementPage() -> impl IntoView {
         let val = edit_value.get();
 
         set_editing_field.set(None);
+        if edit_start.with_value(|start| *start == val) {
+            return;
+        }
 
         // Bug fix: previously the auto-JSON heuristic parsed *any* input that
         // happened to look like JSON — booleans, `null`, or a number written
@@ -229,7 +271,9 @@ pub fn ProfileManagementPage() -> impl IntoView {
         spawn_local(async move {
             match commands::update_profile_field(&path, &field, &json_val).await {
                 Ok(detail) => {
-                    set_selected_detail.set(Some(detail));
+                    if still_open(&path) {
+                        set_selected_detail.set(Some(detail));
+                    }
                     set_action_success.set(Some(format!("Updated '{}'", field)));
                 }
                 Err(e) => set_action_error.set(Some(e)),
@@ -248,14 +292,18 @@ pub fn ProfileManagementPage() -> impl IntoView {
         set_action_success.set(None);
 
         spawn_local(async move {
-            match commands::extract_specs_from_profile(&path).await {
+            let answer = commands::extract_specs_from_profile(&path).await;
+            set_specs_loading.set(false);
+            if !still_open(&path) {
+                return;
+            }
+            match answer {
                 Ok(specs) => {
                     set_editor_specs.set(Some(specs));
                     set_show_specs_editor.set(true);
                 }
                 Err(e) => set_action_error.set(Some(format!("Failed to load specs: {}", e))),
             }
-            set_specs_loading.set(false);
         });
     };
 
@@ -271,9 +319,11 @@ pub fn ProfileManagementPage() -> impl IntoView {
         spawn_local(async move {
             match commands::save_profile_specs(&path, &specs).await {
                 Ok(detail) => {
-                    set_selected_detail.set(Some(detail));
-                    set_show_specs_editor.set(false);
-                    set_editor_specs.set(None);
+                    if still_open(&path) {
+                        set_selected_detail.set(Some(detail));
+                        set_show_specs_editor.set(false);
+                        set_editor_specs.set(None);
+                    }
                     set_action_success.set(Some("Profile specs saved".to_string()));
                     // Refresh list in case name changed
                     if let Ok(list) = commands::list_profiles().await {
@@ -577,6 +627,7 @@ pub fn ProfileManagementPage() -> impl IntoView {
                                                                                                 <span
                                                                                                     on:click=move |_| {
                                                                                                         set_editing_field.set(Some(key_click.clone()));
+                                                                                                        edit_start.set_value(val_click.clone());
                                                                                                         set_edit_value.set(val_click.clone());
                                                                                                         set_action_error.set(None);
                                                                                                         set_action_success.set(None);

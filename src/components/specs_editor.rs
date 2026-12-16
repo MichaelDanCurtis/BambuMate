@@ -39,6 +39,9 @@ pub fn SpecsEditor(
     #[prop(default = "Back")] cancel_label: &'static str,
     #[prop(default = true)] show_printer: bool,
     #[prop(default = true)] fill_defaults: bool,
+    /// The action is running: it can't be started again or left.
+    #[prop(into, default = false.into())]
+    busy: Signal<bool>,
 ) -> impl IntoView {
     // Optionally fill in derived defaults
     let mut specs = specs;
@@ -667,13 +670,14 @@ pub fn SpecsEditor(
 
             // Actions
             <div class="specs-editor-actions">
-                <button class="btn btn-secondary" on:click=move |_| on_cancel.run(())>
+                <button class="btn btn-secondary" disabled=move || busy.get()
+                    on:click=move |_| on_cancel.run(())>
                     {cancel_label}
                 </button>
                 <button class="btn btn-secondary" on:click=do_reset>
                     "Reset"
                 </button>
-                <button class="btn btn-primary" on:click=do_generate>
+                <button class="btn btn-primary" disabled=move || busy.get() on:click=do_generate>
                     {action_label}
                 </button>
             </div>

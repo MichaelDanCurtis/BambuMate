@@ -849,6 +849,15 @@ async function driveApp(browserType, engine, baseUrl) {
     await page.waitForSelector(".drop-zone", { timeout: 15000 });
   });
 
+  await step(run, page, "a file that isn't a photo is refused in words", async () => {
+    await page.setInputFiles("#photo-file-input", {
+      name: "notes.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("not a photo"),
+    });
+    await page.waitForSelector('.drop-zone:has-text("Unsupported file type")', { timeout: 5000 });
+  });
+
   const uploaded = await step(run, page, "choosing a photo moves to the ready state", async () => {
     await page.setInputFiles("#photo-file-input", {
       name: "print.png",
@@ -1115,6 +1124,18 @@ async function driveApp(browserType, engine, baseUrl) {
     const calHref = await page.locator(".pm-actions a.pm-calibrate").getAttribute("href");
     if (!calHref || !calHref.startsWith("/filament/calibrate?preset=") || calHref.includes(" ")) throw new Error(`profile Calibrate link: ${calHref}`);
     return `${title}, ${keys} field rows`;
+  });
+
+  await step(run, page, "clicking into a field and out again saves nothing", async () => {
+    const before = (await callsOf("update_profile_field")).length;
+    await page.locator("td.field-value span").first().click();
+    const input = page.locator(".field-edit-input");
+    await input.focus();
+    await input.blur();
+    await input.waitFor({ state: "detached", timeout: 3000 });
+    await page.waitForTimeout(200);
+    const after = (await callsOf("update_profile_field")).length;
+    if (after !== before) throw new Error("an unchanged field was saved");
   });
 
   await step(run, page, "a profile's Calibrate link carries its exact path and opens the tab on it", async () => {
@@ -5812,6 +5833,11 @@ async function driveApp(browserType, engine, baseUrl) {
       request: { id: "a2", header: "Question", question: "Which printer?", options: [], allow_other: true },
     });
     await page.fill(".ag-ask .ag-other-input", "X1 Carbon");
+    // The reply still streams in above: it must not clear what was typed.
+    await emit({ kind: "message_delta", session_id: "sess-1", item_id: "m1", text: " One moment." });
+    await page.waitForFunction(() => document.querySelector(".ag-agent")?.textContent.includes("One moment."), null, { timeout: 3000 });
+    const typed = await page.inputValue(".ag-ask .ag-other-input");
+    if (typed !== "X1 Carbon") throw new Error(`the typed answer became "${typed}"`);
     await page.click(".ag-ask .ag-other-send");
     await page.waitForFunction(() => window.__ipc.calls.some((c) => c.cmd === "agent_answer" && c.args.askId === "a2"), null, { timeout: 3000 });
     const ans = (await called("agent_answer")).find((c) => c.args.askId === "a2");

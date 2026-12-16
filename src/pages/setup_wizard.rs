@@ -232,7 +232,12 @@ pub fn SetupWizard(
         available_models.set(vec![]);
         selected_model.set(String::new());
         spawn_local(async move {
-            match commands::list_models(&provider).await {
+            let answer = commands::list_models(&provider).await;
+            // Another provider was chosen since: its own answer is coming.
+            if selected_provider.try_get_untracked().as_ref() != Some(&provider) {
+                return;
+            }
+            match answer {
                 Ok(response) => {
                     vision_available.set(response.vision_available);
                     // Preselect the backend-recommended model when possible.

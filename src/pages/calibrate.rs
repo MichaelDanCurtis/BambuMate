@@ -305,11 +305,11 @@ fn Picker() -> impl IntoView {
             })}
             <Show when=move || !search.with(|q| q.trim().is_empty())>
                 <ul class="cal-presets">
-                    {move || matching(&presets.get(), &search.get()).into_iter().map(|p| view! {
+                    {move || presets.with(|p| search.with(|q| matching(p, q))).into_iter().map(|p| view! {
                         <li><a class="cal-preset" href=preset_href(&p.path)>{untrusted_text(&p.name, NAME_MAX)}</a></li>
                     }).collect_view()}
                 </ul>
-                <Show when=move || more_than_shown(&presets.get(), &search.get())>
+                <Show when=move || presets.with(|p| search.with(|q| more_than_shown(p, q)))>
                     <p class="cal-quiet">"Type more to narrow the list."</p>
                 </Show>
             </Show>

@@ -5,7 +5,7 @@
 use leptos::html::Div;
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -17,21 +17,15 @@ use crate::components::defect_report::DefectReportDisplay;
 use crate::components::history_panel::HistoryPanel;
 use crate::components::patterns::{Hero, PageHeader, StateKind, StateText};
 use crate::journal::bridge as journal_bridge;
-use crate::journal::format::{analyze_prefill, data_url_base64, entry_href, NAME_MAX};
+use crate::journal::format::{
+    analyze_prefill, data_url_base64, entry_href, MAX_PHOTO_BYTES, NAME_MAX, TOO_LARGE,
+};
 use crate::pages::analysis_view::{analysis_detail, quality_tone, quality_word};
 use crate::pages::slice::file_name;
 use crate::printer::types::untrusted_text;
 use crate::slicer::state::newest_source;
 use crate::slicer::SlicerShared;
 use crate::viewport::ModelViewport;
-
-/// Request payload for print analysis.
-#[derive(Debug, Clone, Serialize)]
-pub struct AnalyzeRequest {
-    pub image_base64: String,
-    pub profile_path: Option<String>,
-    pub material_type: Option<String>,
-}
 
 /// Detected defect from AI analysis.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -680,60 +674,43 @@ fn PhotoDropZone(
     let (is_loading, set_is_loading) = signal(false);
     let file_input_id = "photo-file-input";
 
-    // Callback to process a loaded file
-    let handle_file_loaded = move |(mime, base64): (String, String)| {
-        set_image_preview.set(Some(format!("data:{};base64,{}", mime, base64)));
-        set_state.set(AnalysisState::Ready(base64));
+    let load_error = RwSignal::new(None::<String>);
+
+    let load = move |files: Option<web_sys::FileList>| {
+        let Some(file) = files.and_then(|files| files.get(0)) else {
+            return;
+        };
+        load_error.set(None);
+        if file.size() > MAX_PHOTO_BYTES {
+            load_error.set(Some(TOO_LARGE.to_string()));
+            return;
+        }
+        set_is_loading.set(true);
+        spawn_local(async move {
+            match read_file_as_base64(file).await {
+                Ok((mime, base64)) => {
+                    set_image_preview.try_set(Some(format!("data:{mime};base64,{base64}")));
+                    set_state.try_set(AnalysisState::Ready(base64));
+                }
+                Err(e) => {
+                    load_error.try_set(Some(e));
+                }
+            }
+            set_is_loading.try_set(false);
+        });
     };
 
-    // Handle drop event
     let on_drop = move |ev: web_sys::DragEvent| {
         ev.prevent_default();
         set_is_over.set(false);
-
-        if let Some(dt) = ev.data_transfer() {
-            if let Some(files) = dt.files() {
-                if let Some(file) = files.get(0) {
-                    set_is_loading.set(true);
-                    spawn_local(async move {
-                        match read_file_as_base64(file).await {
-                            Ok(loaded) => {
-                                handle_file_loaded(loaded);
-                            }
-                            Err(e) => {
-                                web_sys::console::error_1(
-                                    &format!("Failed to read file: {}", e).into(),
-                                );
-                            }
-                        }
-                        set_is_loading.set(false);
-                    });
-                }
-            }
-        }
+        load(ev.data_transfer().and_then(|dt| dt.files()));
     };
 
-    // Handle file input change
     let on_input_change = move |ev: web_sys::Event| {
         let input: web_sys::HtmlInputElement = event_target(&ev);
-        if let Some(files) = input.files() {
-            if let Some(file) = files.get(0) {
-                set_is_loading.set(true);
-                spawn_local(async move {
-                    match read_file_as_base64(file).await {
-                        Ok(loaded) => {
-                            handle_file_loaded(loaded);
-                        }
-                        Err(e) => {
-                            web_sys::console::error_1(
-                                &format!("Failed to read file: {}", e).into(),
-                            );
-                        }
-                    }
-                    set_is_loading.set(false);
-                });
-            }
-        }
+        load(input.files());
+        // So choosing the same file again after an error is a change.
+        input.set_value("");
     };
 
     view! {
@@ -767,6 +744,9 @@ fn PhotoDropZone(
                             on:change=on_input_change.clone()
                         />
                         <p class="drop-formats">"Supports JPEG, PNG, WebP"</p>
+                        {move || load_error.get().map(|e| view! {
+                            <StateText kind=StateKind::Error message=e />
+                        })}
                     </div>
                 }
             >
@@ -887,14 +867,6 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
 fn event_target_value(ev: &web_sys::Event) -> String {
     ev.target()
         .and_then(|t| t.dyn_into::<web_sys::HtmlSelectElement>().ok())
-        .map(|el| el.value())
-        .unwrap_or_default()
-}
-
-/// Helper to get event target value from input element
-fn event_target_value_input(ev: &web_sys::Event) -> String {
-    ev.target()
-        .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
         .map(|el| el.value())
         .unwrap_or_default()
 }

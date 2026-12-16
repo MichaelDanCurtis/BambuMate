@@ -399,6 +399,9 @@ pub fn FilamentSearchPage() -> impl IntoView {
     // the per-nozzle AI tuning choice from SpecsEditor. Generates one profile
     // per selected nozzle type sequentially.
     let do_generate_with_specs = move |request: GenerateRequest| {
+        if is_generating.get_untracked() {
+            return;
+        }
         set_generate_results.set(vec![]);
         set_install_results.set(vec![]);
         set_pending_installs.set(vec![]);
@@ -406,6 +409,7 @@ pub fn FilamentSearchPage() -> impl IntoView {
 
         set_is_generating.set(true);
         let base_profile_path = selected_base_profile_path.get();
+        let generating_for = current_specs.get_untracked();
         spawn_local(async move {
             let GenerateRequest {
                 specs: edited_specs,
@@ -465,10 +469,21 @@ pub fn FilamentSearchPage() -> impl IntoView {
                 }
                 results.push((printer, result));
             }
+            set_is_generating.set(false);
+            // A search started meanwhile: these profiles are for the filament
+            // the user has left, and would show under the new one.
+            let still_here = show_editor.try_get_untracked() == Some(true)
+                && current_specs.try_get_untracked() == Some(generating_for);
+            if !still_here {
+                return;
+            }
             set_tuning_notes.set(notes_by_printer);
             set_pending_installs.set(installs);
             set_generate_results.set(results);
-            set_is_generating.set(false);
+            // Back from here returns to the values as edited. Set once the
+            // editor is gone, as a new value redraws it.
+            set_specs_from_merge.set(true);
+            set_current_specs.set(Some(edited_specs));
         });
     };
 
@@ -1021,6 +1036,7 @@ pub fn FilamentSearchPage() -> impl IntoView {
                                     specs=specs
                                     on_generate=move |request: GenerateRequest| do_generate_with_specs(request)
                                     on_cancel=move |_| cancel_editor()
+                                    busy=is_generating
                                 />
                             </div>
                         });

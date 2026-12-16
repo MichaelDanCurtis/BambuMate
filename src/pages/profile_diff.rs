@@ -58,8 +58,9 @@ pub fn ProfileDiffPage() -> impl IntoView {
     let (collapsed, set_collapsed) = signal::<Vec<String>>(vec![]);
 
     // Build options signal from both profile lists
-    let all_options =
-        Signal::derive(move || build_select_options(&user_profiles.get(), &system_profiles.get()));
+    let all_options = Signal::from(Memo::new(move |_| {
+        user_profiles.with(|user| system_profiles.with(|system| build_select_options(user, system)))
+    }));
 
     // Load both user and system profiles on mount
     Effect::new(move |_| {
