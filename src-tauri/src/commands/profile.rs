@@ -105,11 +105,20 @@ pub struct TargetPrinterOptions {
     pub default_nozzle_size: String,
 }
 
+/// Everything under a preset folder except `.backups`, where the app keeps
+/// the old copy of each preset it changes: a backup is not a preset.
+fn preset_files(dir: &std::path::Path) -> impl Iterator<Item = walkdir::DirEntry> {
+    WalkDir::new(dir)
+        .into_iter()
+        .filter_entry(|e| e.file_name() != ".backups")
+        .filter_map(|e| e.ok())
+}
+
 /// List all user filament profiles.
 ///
 /// Scans the user filament directory and returns summary info for each profile.
 /// Returns an empty vec if Bambu Studio is not installed (not an error).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_profiles() -> Result<Vec<ProfileInfo>, String> {
     let paths = match BambuPaths::detect() {
         Ok(p) => p,
@@ -129,7 +138,7 @@ pub fn list_profiles() -> Result<Vec<ProfileInfo>, String> {
 
     let mut profiles: Vec<ProfileInfo> = Vec::new();
 
-    for entry in WalkDir::new(&user_dir).into_iter().filter_map(|e| e.ok()) {
+    for entry in preset_files(&user_dir) {
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -160,7 +169,7 @@ pub fn list_profiles() -> Result<Vec<ProfileInfo>, String> {
 /// Read a single profile with full detail.
 ///
 /// Returns the profile data including metadata from the companion .info file.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_profile_command(path: String) -> Result<ProfileDetail, String> {
     let file_path = std::path::Path::new(&path);
 
@@ -203,7 +212,7 @@ pub fn read_profile_command(path: String) -> Result<ProfileDetail, String> {
 ///
 /// Quick check: counts .json files in the system filaments directory.
 /// Useful for health checks and UI display.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_system_profile_count() -> Result<usize, String> {
     let paths = match BambuPaths::detect() {
         Ok(p) => p,
@@ -235,7 +244,7 @@ pub fn get_system_profile_count() -> Result<usize, String> {
 ///
 /// Scans the system filament directory and returns summary info for each profile.
 /// These are the built-in profiles like "Generic PLA", "Bambu PLA Basic", etc.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_system_profiles() -> Result<Vec<ProfileInfo>, String> {
     let paths = match BambuPaths::detect() {
         Ok(p) => p,
@@ -287,7 +296,7 @@ pub fn list_system_profiles() -> Result<Vec<ProfileInfo>, String> {
 ///
 /// Discovers printer+nozzle combinations from installed Bambu Studio profiles and
 /// falls back to a built-in set so the UI can always prompt explicitly.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_target_printer_options() -> Result<TargetPrinterOptions, String> {
     let mut labels = HashSet::new();
 
@@ -600,6 +609,9 @@ pub async fn install_generated_profile(
     })?;
 
     // Build target path
+    if std::path::Path::new(&filename).file_name() != Some(std::ffi::OsStr::new(&filename)) {
+        return Err(format!("Not a preset file name: {filename}"));
+    }
     let target_path = user_dir.join(&filename);
 
     // Check for existing file
@@ -691,6 +703,45 @@ pub fn delete_profile(path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// `new` in the shape the field already has. The Profiles page edits a list
+/// as comma-separated text, so text typed over a list becomes a list again:
+/// Bambu Studio's preset fields are lists of strings, and a plain string
+/// there hides the value from everything that reads the preset.
+///
+/// Text splits on commas when that gives the same number of values as before,
+/// when every part is a number, or for the printer list; any other text is
+/// one value, so a comma inside a name survives. One number typed over a list
+/// of several sets them all, which keeps one value per nozzle variant.
+pub(crate) fn keep_field_shape(
+    key: &str,
+    current: Option<&serde_json::Value>,
+    new: serde_json::Value,
+) -> serde_json::Value {
+    let (Some(serde_json::Value::Array(old)), serde_json::Value::String(text)) = (current, &new)
+    else {
+        return new;
+    };
+    let parts: Vec<&str> = text
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let numeric = !parts.is_empty()
+        && parts
+            .iter()
+            .all(|p| p.trim_end_matches('%').parse::<f64>().is_ok());
+    let values: Vec<&str> = if key == "compatible_printers" {
+        parts
+    } else if numeric && parts.len() == 1 && old.len() > 1 {
+        vec![parts[0]; old.len()]
+    } else if numeric || parts.len() == old.len() {
+        parts
+    } else {
+        vec![text.trim()]
+    };
+    serde_json::Value::from(values)
+}
+
 /// Update a single field in a profile and write it back atomically.
 ///
 /// The value is a JSON string that will be parsed as a serde_json::Value.
@@ -710,6 +761,13 @@ pub fn update_profile_field(
     let json_value: serde_json::Value =
         serde_json::from_str(&value).map_err(|e| format!("Invalid JSON value: {}", e))?;
 
+    let current = profile.raw().get(&key);
+    let json_value = keep_field_shape(&key, current, json_value);
+    if current == Some(&json_value) {
+        // Nothing changed: rewriting the file would mark the preset as edited
+        // and have Bambu Studio sync it again.
+        return read_profile_command(path);
+    }
     profile.raw_mut().insert(key.clone(), json_value);
 
     let outcome = write_profile_edit(&profile, file_path)
@@ -733,7 +791,8 @@ pub(crate) fn duplicate_target(
     user_dir: &std::path::Path,
     new_name: &str,
 ) -> (String, std::path::PathBuf) {
-    let file_for = |name: &str| user_dir.join(format!("{}.json", name.replace(['/', '\\'], "_")));
+    let file_for =
+        |name: &str| user_dir.join(format!("{}.json", generator::preset_file_stem(name)));
     let mut name = new_name.to_string();
     let mut n = 2;
     while file_for(&name).exists() {
@@ -1148,7 +1207,7 @@ pub struct BaseProfileMatch {
 /// reused for 5 minutes; subsequent calls skip disk I/O entirely and only
 /// filter/sort the cached entries. Call `refresh_base_profile_index` after
 /// installing/removing profiles to force an immediate rebuild.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn search_base_profiles(
     query: String,
     material_type: Option<String>,
@@ -1209,7 +1268,7 @@ fn collect_target_printer_labels(dir: &std::path::Path, labels: &mut HashSet<Str
         return;
     }
 
-    for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+    for entry in preset_files(dir) {
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -1394,7 +1453,7 @@ fn build_base_profile_index() -> Result<Vec<BaseProfileIndexEntry>, String> {
 }
 
 fn index_dir_into(dir: &std::path::Path, out: &mut Vec<BaseProfileIndexEntry>) {
-    for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+    for entry in preset_files(dir) {
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -1468,6 +1527,71 @@ mod tests {
     use crate::profile::reader::{read_profile, read_profile_metadata};
     use crate::profile::sync::NewPresetWrite;
     use std::collections::HashSet;
+
+    #[test]
+    fn backups_are_not_listed_as_presets() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"{"name":"My PLA","filament_type":["PLA"]}"#;
+        std::fs::create_dir_all(dir.path().join("base/.backups")).unwrap();
+        std::fs::write(dir.path().join("base/My PLA.json"), body).unwrap();
+        std::fs::write(dir.path().join("base/.backups/My PLA_1.json"), body).unwrap();
+        let mut out = Vec::new();
+        super::index_dir_into(dir.path(), &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].path.contains(".backups"));
+    }
+
+    #[test]
+    fn text_typed_over_a_list_stays_a_list() {
+        use super::keep_field_shape;
+        use serde_json::json;
+        let edit = |key: &str, old: serde_json::Value, text: &str| {
+            keep_field_shape(key, Some(&old), json!(text))
+        };
+
+        // The page shows ["220","225"] as "220, 225" and sends that back.
+        let temps = json!(["220", "225"]);
+        assert_eq!(edit("nozzle_temperature", temps.clone(), "220, 225"), temps);
+        assert_eq!(
+            edit("nozzle_temperature", temps.clone(), "230, 235"),
+            json!(["230", "235"])
+        );
+        // One value for a preset with one per nozzle variant sets them all.
+        assert_eq!(
+            edit("nozzle_temperature", temps, "215"),
+            json!(["215", "215"])
+        );
+        assert_eq!(edit("fan_max_speed", json!(["80"]), "90%"), json!(["90%"]));
+        assert_eq!(
+            edit("nozzle_temperature", json!(["220"]), "220, 225"),
+            json!(["220", "225"])
+        );
+        assert_eq!(
+            edit("compatible_printers", json!(["A"]), "A, B 0.4 nozzle"),
+            json!(["A", "B 0.4 nozzle"])
+        );
+        assert_eq!(edit("compatible_printers", json!(["A"]), ""), json!([]));
+        // A comma inside a single text value is part of it.
+        assert_eq!(
+            edit("filament_vendor", json!(["Acme"]), "Acme, Inc"),
+            json!(["Acme, Inc"])
+        );
+    }
+
+    #[test]
+    fn plain_and_already_shaped_values_are_left_alone() {
+        use super::keep_field_shape;
+        use serde_json::json;
+        assert_eq!(
+            keep_field_shape("name", Some(&json!("Old")), json!("A, B")),
+            json!("A, B")
+        );
+        assert_eq!(keep_field_shape("new_key", None, json!("1")), json!("1"));
+        assert_eq!(
+            keep_field_shape("nozzle_temperature", Some(&json!(["1"])), json!(["2", "3"])),
+            json!(["2", "3"])
+        );
+    }
 
     #[test]
     fn duplicate_uses_generated_ids_and_names_the_file_after_the_preset() {

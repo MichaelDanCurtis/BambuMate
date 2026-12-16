@@ -42,6 +42,28 @@ pub fn generate_filament_id() -> String {
     format!("P{:07x}", u32::from_be_bytes(bytes) & 0x0FFF_FFFF)
 }
 
+/// A filament preset's name for one printer: `{brand} {material} {serial}
+/// @{printer}`, without the serial when there is none.
+pub(crate) fn preset_name(brand: &str, material: &str, serial: &str, printer: &str) -> String {
+    if serial.is_empty() {
+        format!("{brand} {material} @{printer}")
+    } else {
+        format!("{brand} {material} {serial} @{printer}")
+    }
+}
+
+/// The file name, without `.json`, of the preset called `name`. Characters a
+/// file name can't hold become `_`: "PLA/PHA" would otherwise name a folder.
+/// Only the file name changes, not the preset's own name.
+pub(crate) fn preset_file_stem(name: &str) -> String {
+    let name = name.replace(['/', '\\'], "_");
+    if cfg!(windows) {
+        name.replace([':', '*', '?', '"', '<', '>', '|'], "_")
+    } else {
+        name
+    }
+}
+
 /// Search the user filament directory for an existing profile that belongs to the
 /// same filament (same brand + material + serial) and return its `filament_id`.
 ///
@@ -68,11 +90,7 @@ pub fn find_existing_filament_id(
 
     // Build the filename prefix that uniquely identifies this filament regardless
     // of printer/nozzle. The "@" separator comes right after the identity portion.
-    let prefix = if serial.is_empty() {
-        format!("{} {} @", brand, material)
-    } else {
-        format!("{} {} {} @", brand, material, serial)
-    };
+    let prefix = preset_file_stem(&preset_name(brand, material, serial, ""));
 
     let entries = match std::fs::read_dir(user_dir) {
         Ok(e) => e,
@@ -418,14 +436,7 @@ pub fn generate_profile(
 
     // 2. Set identity fields
     let printer = target_printer.unwrap_or("Bambu Lab H2C 0.4 nozzle");
-    let profile_name = if specs.serial.is_empty() {
-        format!("{} {} @{}", specs.brand, specs.material, printer)
-    } else {
-        format!(
-            "{} {} {} @{}",
-            specs.brand, specs.material, specs.serial, printer
-        )
-    };
+    let profile_name = preset_name(&specs.brand, &specs.material, &specs.serial, printer);
 
     profile.set_string("name", profile_name.clone());
     profile.set_string("inherits", String::new()); // Fully flattened
@@ -493,14 +504,7 @@ pub fn generate_profile(
     let metadata = super::sync::metadata_for_new(user_id);
 
     // 10. Generate filename
-    let filename = if specs.serial.is_empty() {
-        format!("{} {} @{}.json", specs.brand, specs.material, printer)
-    } else {
-        format!(
-            "{} {} {} @{}.json",
-            specs.brand, specs.material, specs.serial, printer
-        )
-    };
+    let filename = format!("{}.json", preset_file_stem(&profile_name));
 
     debug!(
         "Generated profile '{}' with {} fields (base: {})",
@@ -563,6 +567,25 @@ fn apply_compat_defaults(profile: &mut FilamentProfile) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_slash_in_a_name_stays_out_of_the_file_name() {
+        let name = super::preset_name("Acme", "PLA/PHA", "Red", "Bambu Lab H2D 0.4 nozzle");
+        assert_eq!(name, "Acme PLA/PHA Red @Bambu Lab H2D 0.4 nozzle");
+        assert_eq!(
+            super::preset_file_stem(&name),
+            "Acme PLA_PHA Red @Bambu Lab H2D 0.4 nozzle"
+        );
+        // A second printer's variant still finds the first one's file.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Acme PLA_PHA Red @X.json"),
+            r#"{"name":"Acme PLA/PHA Red @X","filament_id":"P1234567"}"#,
+        )
+        .unwrap();
+        let id = super::find_existing_filament_id("Acme", "PLA/PHA", "Red", dir.path());
+        assert_eq!(id.as_deref(), Some("P1234567"));
+    }
 
     #[test]
     fn compat_defaults_added_when_fields_absent() {
@@ -647,7 +670,9 @@ mod tests {
 /// Check if Bambu Studio is currently running.
 ///
 /// Uses platform-specific process detection:
-/// - macOS/Linux: `pgrep -f BambuStudio`
+/// - macOS/Linux: `pgrep -x`, the process name only. With `-f` any process
+///   with "BambuStudio" in its arguments counted, such as an editor or a
+///   `tail` with a file from Bambu Studio's folder open.
 /// - Windows: `tasklist /FI` filtering for BambuStudio.exe
 ///
 /// This is a lightweight check using std::process::Command to avoid
@@ -655,7 +680,7 @@ mod tests {
 #[cfg(target_os = "macos")]
 pub fn is_bambu_studio_running() -> bool {
     std::process::Command::new("pgrep")
-        .arg("-f")
+        .arg("-x")
         .arg("BambuStudio")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -686,8 +711,8 @@ pub fn is_bambu_studio_running() -> bool {
 #[cfg(target_os = "linux")]
 pub fn is_bambu_studio_running() -> bool {
     std::process::Command::new("pgrep")
-        .arg("-f")
-        .arg("BambuStudio")
+        .arg("-x")
+        .arg("bambu-studio|BambuStudio")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()

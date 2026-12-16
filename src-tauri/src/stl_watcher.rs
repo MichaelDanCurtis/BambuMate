@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use tracing::{info, warn};
@@ -77,10 +78,17 @@ pub type NewStlHook = Arc<dyn Fn(StlFile) + Send + Sync>;
 /// Records the `.stl` files a watcher event created. Each file that is new
 /// to the list is passed to `hook`, outside the list's lock.
 fn handle_event(event: &Event, files: &Mutex<ReceivedFiles>, hook: &Mutex<Option<NewStlHook>>) {
-    if !matches!(event.kind, EventKind::Create(_)) {
+    // A file saved under a temporary name and renamed, or moved into the
+    // folder, arrives as a rename; so does one leaving it, which is why the
+    // path must exist.
+    let renamed = matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
+    if !renamed && !matches!(event.kind, EventKind::Create(_)) {
         return;
     }
     for path in &event.paths {
+        if renamed && !path.exists() {
+            continue;
+        }
         let is_stl = path
             .extension()
             .and_then(|e| e.to_str())
@@ -242,6 +250,28 @@ mod tests {
         handle_event(&modify, &files, &hook);
         assert_eq!(*seen.lock().unwrap(), vec!["a.stl", "B.STL"]);
         assert_eq!(files.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_file_renamed_to_stl_counts_and_one_renamed_away_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("part.stl");
+        std::fs::write(&here, "solid").unwrap();
+        let files = Mutex::new(ReceivedFiles::default());
+        let event = Event::new(EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::Any,
+        )))
+        .add_path(dir.path().join("gone.stl"))
+        .add_path(here);
+        handle_event(&event, &files, &Mutex::new(None));
+        let names: Vec<_> = files
+            .lock()
+            .unwrap()
+            .snapshot()
+            .into_iter()
+            .map(|f| f.filename)
+            .collect();
+        assert_eq!(names, ["part.stl"]);
     }
 
     #[test]

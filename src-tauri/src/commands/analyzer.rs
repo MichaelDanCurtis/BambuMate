@@ -196,12 +196,6 @@ pub async fn analyze_print(
         .profile_path
         .clone()
         .unwrap_or_else(|| "no_profile".to_string());
-    // Store image only if profile was provided (for profile-specific history)
-    let image_for_history: Option<String> = if request.profile_path.is_some() {
-        Some(request.image_base64.clone())
-    } else {
-        None
-    };
 
     let session_id: Option<i64> = tokio::task::spawn_blocking(move || -> Option<i64> {
         let history = match RefinementHistory::new(&db_path) {
@@ -211,11 +205,9 @@ pub async fn analyze_print(
                 return None;
             }
         };
-        match history.record_analysis(
-            &profile_for_history,
-            image_for_history.as_deref(),
-            &analysis_json,
-        ) {
+        // The photo isn't stored: nothing reads it back, and each one added
+        // megabytes to the database.
+        match history.record_analysis(&profile_for_history, None, &analysis_json) {
             Ok(id) => {
                 info!("Recorded analysis session {}", id);
                 Some(id)
@@ -297,7 +289,18 @@ pub async fn apply_recommendations(
 
         // Format value for Bambu Studio (string in array)
         let formatted = format_value_for_profile(rec.recommended_value, &rec.parameter);
-        data.insert(rec.parameter.clone(), serde_json::json!([formatted]));
+        // A list of several values, one per nozzle variant, keeps its length.
+        let value = match data.get(&rec.parameter) {
+            Some(current @ serde_json::Value::Array(old)) if !old.is_empty() => {
+                crate::commands::profile::keep_field_shape(
+                    &rec.parameter,
+                    Some(current),
+                    formatted.into(),
+                )
+            }
+            _ => serde_json::json!([formatted]),
+        };
+        data.insert(rec.parameter.clone(), value);
 
         changes.push(AppliedChange {
             parameter: rec.parameter.clone(),
@@ -359,8 +362,12 @@ fn format_value_for_profile(value: f32, parameter: &str) -> String {
         "filament_retraction_length" => format!("{:.1}", value),
         // Speed: integers
         "filament_retraction_speed" => format!("{:.0}", value),
-        // Flow/pressure: 2 decimals
-        "filament_flow_ratio" | "pressure_advance" => format!("{:.2}", value),
+        // Flow/pressure: up to 3 decimals, as a calibrated value has. Two
+        // turned 0.954 into 0.95.
+        "filament_flow_ratio" | "pressure_advance" => {
+            let text = format!("{value:.3}");
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        }
         _ => format!("{}", value),
     }
 }
@@ -378,19 +385,7 @@ pub(crate) fn get_ai_settings(app: &tauri::AppHandle) -> Result<(String, String,
         .and_then(|v| v.as_str().map(|s| s.to_string()))
         .unwrap_or_else(|| "claude".to_string());
 
-    // Get model preference (default based on provider)
-    let default_model = match provider.as_str() {
-        "claude" => "claude-sonnet-4-20250514",
-        "openai" => "gpt-4o",
-        "kimi" => "moonshot-v1-128k",
-        "openrouter" => "anthropic/claude-sonnet-4",
-        "local" => "default",
-        _ => "claude-sonnet-4-20250514",
-    };
-    let model = store
-        .get("ai_model")
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| default_model.to_string());
+    let model = crate::commands::scraper::get_ai_model(app)?;
 
     // Local provider passes the server URL as the "api_key"
     if provider == "local" {
@@ -620,6 +615,14 @@ fn format_change(current: f32, recommended: f32, unit: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_values_keep_three_decimals() {
+        for (value, text) in [(0.954, "0.954"), (0.95, "0.95"), (1.0, "1")] {
+            assert_eq!(format_value_for_profile(value, "filament_flow_ratio"), text);
+        }
+        assert_eq!(format_value_for_profile(0.04, "pressure_advance"), "0.04");
+    }
 
     #[test]
     fn test_parameter_display_info() {
