@@ -887,17 +887,35 @@ async function driveApp(browserType, engine, baseUrl) {
       });
       await field("Bed Max").fill("80");
       await field("Cost").fill("31.5");
+      const hot = () => field("Hot Plate").inputValue();
+      if ((await hot()) !== "80") throw new Error(`Hot Plate shows ${await hot()} for a bed of up to 80`);
       await page.click('.editor-section button:has-text("Generate Profile")');
       await page.waitForSelector(".profile-preview", { timeout: 20000 });
       const sent = await sentSpecs();
       const plates = [sent.hot_plate_temp, sent.hot_plate_temp_initial_layer, sent.eng_plate_temp];
       if (String(plates) !== "80,80,0") throw new Error(`the plates went out as ${plates}`);
 
+      // Back and Reset: the plates follow again, unless the user sets one.
+      await doneStep("Tune").click();
+      await field("Cost").waitFor({ timeout: 5000 });
+      await page.click('.specs-editor button:has-text("Reset")');
+      if ((await hot()) !== "60") throw new Error(`Reset left Hot Plate at ${await hot()}`);
+      await field("Bed Max").fill("70");
+      await field("Cost").fill("31.5");
+      if ((await hot()) !== "70") throw new Error(`after Reset, Hot Plate stays at ${await hot()}`);
+      await field("Hot Plate").fill("60");
+      await page.click('.editor-section button:has-text("Generate Profile")');
+      await page.waitForSelector(".profile-preview", { timeout: 20000 });
+      if ((await sentSpecs()).hot_plate_temp !== 60) throw new Error("a plate the user set was changed");
+
       // The next lookup answers exactly what was edited before.
       await page.click(".fs-search-another");
       await page.waitForSelector(".fs-search-hero .search-input", { timeout: 5000 });
       await openEditor(sent);
       await page.click('.specs-editor button:has-text("Reset")');
+      await field("Bed Max").fill("90");
+      await field("Cost").click();
+      if ((await hot()) !== "80") throw new Error(`the source's own Hot Plate became ${await hot()}`);
       const cost = await field("Cost").inputValue();
       if (cost !== "31.5") throw new Error(`Reset went back to the earlier lookup's ${cost}`);
       await page.click(".fs-search-another");

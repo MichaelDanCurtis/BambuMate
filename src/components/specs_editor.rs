@@ -34,8 +34,15 @@ pub struct GenerateRequest {
 /// `value` with up to four decimals and no trailing zeros. A preset's 0.954
 /// flow or 0.5 mm³/s must come back from the form as it went in.
 fn decimal(value: f32) -> String {
-    let text = format!("{value:.4}");
-    text.trim_end_matches('0').trim_end_matches('.').to_string()
+    let rounded = format!("{value:.4}");
+    let rounded = rounded.trim_end_matches('0').trim_end_matches('.');
+    // From 1024 up an f32 has no exact fourth decimal: 1234.56 is 1234.5601.
+    let shortest = value.to_string();
+    if shortest.len() < rounded.len() {
+        shortest
+    } else {
+        rounded.to_string()
+    }
 }
 
 #[component]
@@ -57,6 +64,13 @@ pub fn SpecsEditor(
 ) -> impl IntoView {
     // Optionally fill in derived defaults
     let returning = reset_to.is_some();
+    // Which plates the source left out, so that the form fills them.
+    let source = plates(reset_to.as_ref().unwrap_or(&specs));
+    let filled_plates = move |s: &FilamentSpecs| {
+        let range = plates_from_bed_range(s.bed_temp_min, s.bed_temp_max);
+        let shown = plates(s);
+        std::array::from_fn(|i| range[i].filter(|_| source[i].is_none() && shown[i] == range[i]))
+    };
     let mut specs = specs;
     let mut original = reset_to.unwrap_or_else(|| specs.clone());
     if fill_defaults {
@@ -273,6 +287,27 @@ pub fn SpecsEditor(
             .unwrap_or_default(),
     );
 
+    // A changed bed range carries over to the plates the form had filled from
+    // it. A plate with a temperature of its own stays.
+    let filled: StoredValue<Plates> = StoredValue::new(filled_plates(&specs));
+    let follow_bed_range = move || {
+        let number = |t: ReadSignal<String>| t.get_untracked().trim().parse::<u16>().ok();
+        let range = plates_from_bed_range(number(bed_temp_min), number(bed_temp_max));
+        let fields = [
+            (hot_plate_temp, set_hot_plate_temp),
+            (eng_plate_temp, set_eng_plate_temp),
+            (cool_plate_temp, set_cool_plate_temp),
+            (textured_plate_temp, set_textured_plate_temp),
+        ];
+        let shown = fields.map(|(plate, _)| number(plate));
+        let moved = filled.try_update_value(|filled| move_filled(filled, shown, range));
+        for ((_, set_plate), to) in fields.into_iter().zip(moved.unwrap_or_default()) {
+            if let Some(to) = to {
+                set_plate.set(to.to_string());
+            }
+        }
+    };
+
     // Why the form can't be used as it is.
     let (input_error, set_input_error) = signal::<Option<String>>(None);
 
@@ -354,6 +389,7 @@ pub fn SpecsEditor(
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
         );
+        filled.set_value(filled_plates(o));
         set_input_error.set(None);
         let defaults = target_printer_options.get_untracked();
         set_selected_printer_model.set(defaults.default_printer_model);
@@ -363,6 +399,7 @@ pub fn SpecsEditor(
     // Build edited specs
     let specs_for_generate = specs.clone();
     let do_generate = move |_| {
+        follow_bed_range();
         let mut edited = specs_for_generate.clone();
 
         // Identity fields
@@ -400,9 +437,6 @@ pub fn SpecsEditor(
         edited.cool_plate_temp = parse_u16(&cool_plate_temp.get());
         edited.eng_plate_temp = parse_u16(&eng_plate_temp.get());
         edited.textured_plate_temp = parse_u16(&textured_plate_temp.get());
-        if show_printer {
-            plates_follow_bed_range(&mut edited, was);
-        }
         edited.hot_plate_temp_initial_layer = first_layer(
             edited.hot_plate_temp,
             was.hot_plate_temp,
@@ -587,7 +621,7 @@ pub fn SpecsEditor(
             // Temperature section
             <div class="specs-section">
                 <h4 class="specs-section-title">"Temperature"</h4>
-                <div class="spec-fields-grid">
+                <div class="spec-fields-grid" on:change=move |_| follow_bed_range()>
                     {spec_input("Nozzle Temp", "C", nozzle_temperature, set_nozzle_temperature,
                         "Main printing temperature. Usually near the top of the manufacturer's range. PLA: 200-220, PETG: 230-250, ABS: 240-260.")}
                     {spec_input("Nozzle Initial Layer", "C", nozzle_temperature_initial_layer, set_nozzle_temperature_initial_layer,
@@ -702,42 +736,31 @@ pub fn SpecsEditor(
     }
 }
 
-/// Carries a changed bed range over to the plates the form had filled from it
-/// (see `fill_derived_defaults`) and the user left alone. A plate with a
-/// temperature of its own stays, and so does one at 0, which the filament
-/// can't go on.
-fn plates_follow_bed_range(edited: &mut FilamentSpecs, was: &FilamentSpecs) {
-    let less_5 = |t: Option<u16>| t.map(|t| t.saturating_sub(5));
-    let (min, max) = (edited.bed_temp_min, edited.bed_temp_max);
-    let follow = |plate: &mut Option<u16>, old: Option<u16>, from: Option<u16>, to: Option<u16>| {
-        if *plate == old && old == from && old != Some(0) && to.is_some() {
-            *plate = to;
-        }
-    };
-    follow(
-        &mut edited.hot_plate_temp,
-        was.hot_plate_temp,
-        was.bed_temp_max,
-        max,
-    );
-    follow(
-        &mut edited.eng_plate_temp,
-        was.eng_plate_temp,
-        was.bed_temp_max,
-        max,
-    );
-    follow(
-        &mut edited.cool_plate_temp,
-        was.cool_plate_temp,
-        was.bed_temp_min,
-        min,
-    );
-    follow(
-        &mut edited.textured_plate_temp,
-        was.textured_plate_temp,
-        less_5(was.bed_temp_min),
-        less_5(min),
-    );
+/// The hot, engineering, cool and textured plate.
+type Plates = [Option<u16>; 4];
+
+fn plates(s: &FilamentSpecs) -> Plates {
+    [
+        s.hot_plate_temp,
+        s.eng_plate_temp,
+        s.cool_plate_temp,
+        s.textured_plate_temp,
+    ]
+}
+
+/// What `fill_derived_defaults` puts on the plates. Never 0, which would mean
+/// that the filament can't go on the plate.
+fn plates_from_bed_range(min: Option<u16>, max: Option<u16>) -> Plates {
+    [max, max, min, min.map(|t| t.saturating_sub(5))].map(|t| t.filter(|t| *t > 0))
+}
+
+/// The plates to change now that the bed range gives `range`: those that still
+/// show what the form filled in. `filled` is brought up to date.
+fn move_filled(filled: &mut Plates, shown: Plates, range: Plates) -> Plates {
+    std::array::from_fn(|i| {
+        let to = range[i].filter(|_| filled[i].is_some() && shown[i] == filled[i])?;
+        (filled[i].replace(to) != Some(to)).then_some(to)
+    })
 }
 
 /// The number in a field, or `None` when it is empty. Text that can't be used
@@ -815,37 +838,21 @@ fn spec_input(
 
 #[cfg(test)]
 mod tests {
-    use super::{decimal, plates_follow_bed_range, read_spec};
-    use crate::commands::FilamentSpecs;
+    use super::{decimal, move_filled, plates_from_bed_range, read_spec};
 
     #[test]
     fn plates_filled_from_the_bed_range_follow_it() {
-        let specs = |range: (u16, u16), plates: [u16; 4]| -> FilamentSpecs {
-            serde_json::from_value(serde_json::json!({
-                "serial": "", "brand": "Acme", "material": "PLA",
-                "source_url": "", "extraction_confidence": 1.0,
-                "bed_temp_min": range.0, "bed_temp_max": range.1,
-                "hot_plate_temp": plates[0], "eng_plate_temp": plates[1],
-                "cool_plate_temp": plates[2], "textured_plate_temp": plates[3],
-            }))
-            .unwrap()
-        };
-        let follow = |was: [u16; 4], now: [u16; 4]| {
-            let mut edited = specs((50, 80), now);
-            plates_follow_bed_range(&mut edited, &specs((45, 60), was));
-            [
-                edited.hot_plate_temp,
-                edited.eng_plate_temp,
-                edited.cool_plate_temp,
-                edited.textured_plate_temp,
-            ]
-            .map(Option::unwrap)
-        };
-        let filled = [60, 60, 45, 40];
-        assert_eq!(follow(filled, filled), [80, 80, 50, 45]);
-        // Typed by the user, at 0, or never from the range.
-        assert_eq!(follow(filled, [65, 60, 45, 40]), [65, 80, 50, 45]);
-        assert_eq!(follow([60, 55, 0, 40], [60, 55, 0, 40]), [80, 55, 0, 45]);
+        let range = |min, max| plates_from_bed_range(Some(min), Some(max));
+        let all = |t: [u16; 4]| t.map(Some);
+        // The source gave the engineering plate its own 60.
+        let mut filled = [Some(60), None, Some(45), Some(40)];
+        let moved = move_filled(&mut filled, all([60, 60, 45, 40]), range(50, 80));
+        assert_eq!(moved, [Some(80), None, Some(50), Some(45)]);
+        // The user puts the hot plate back; no bed on at all; then a new range.
+        let shown = all([60, 60, 50, 45]);
+        assert_eq!(move_filled(&mut filled, shown, range(0, 80)), [None; 4]);
+        let moved = move_filled(&mut filled, shown, range(55, 70));
+        assert_eq!(moved, [None, None, Some(55), Some(50)]);
     }
 
     #[test]
@@ -875,7 +882,13 @@ mod tests {
 
     #[test]
     fn a_value_survives_the_form() {
-        for (value, text) in [(0.954, "0.954"), (0.5, "0.5"), (11.5, "11.5"), (20.0, "20")] {
+        for (value, text) in [
+            (0.954, "0.954"),
+            (0.5, "0.5"),
+            (11.5, "11.5"),
+            (20.0, "20"),
+            (2499.9, "2499.9"),
+        ] {
             assert_eq!(decimal(value), text);
             assert_eq!(text.parse::<f32>().unwrap(), value);
         }
