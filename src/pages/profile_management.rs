@@ -122,9 +122,10 @@ pub fn ProfileManagementPage() -> impl IntoView {
             return;
         };
         let before = selected_detail.get_untracked();
+        let opened = opening.get_value();
         spawn_local(async move {
             let answer = commands::read_profile(&path).await;
-            if !still_open(&path) {
+            if !same_opening(opened) {
                 return;
             }
             // The panel changed meanwhile (a save answered): this read may be
@@ -158,6 +159,7 @@ pub fn ProfileManagementPage() -> impl IntoView {
             missed_refresh.try_set(true);
         } else {
             set_selected_detail.set(Some(detail));
+            set_detail_error.set(None);
         }
     };
     Effect::new(move |_| {
@@ -346,7 +348,10 @@ pub fn ProfileManagementPage() -> impl IntoView {
         spawn_local(async move {
             let answer = commands::extract_specs_from_profile(&path).await;
             set_specs_loading.set(false);
-            if !same_opening(opening) {
+            // Not in place of a form that is being saved.
+            let saving = specs_saving.try_get_untracked().unwrap_or(true)
+                && show_specs_editor.try_get_untracked().unwrap_or(true);
+            if saving || !same_opening(opening) {
                 return;
             }
             match answer {
