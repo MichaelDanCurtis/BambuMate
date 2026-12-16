@@ -103,18 +103,28 @@ impl FilamentCache {
         Ok(())
     }
 
-    /// Like `put`, but leaves an answer already kept for the query that is at
-    /// least as good.
-    pub fn put_if_better(
+    /// What to answer when the user asks the AI about `name`: a good page
+    /// result or, failing that, what the AI said before. A weak page result is
+    /// what the user wants to get past.
+    pub fn get_for_ai(&self, name: &str) -> Result<Option<FilamentSpecs>, String> {
+        let by_name = self
+            .get(name)?
+            .filter(|s| s.source_url == "ai-knowledge" || s.extraction_confidence >= 0.7);
+        match by_name {
+            Some(specs) => Ok(Some(specs)),
+            None => self.get(&ai_key(name)),
+        }
+    }
+
+    /// Keeps the AI's answer beside the page result for the same name. Their
+    /// confidences can't be compared, so neither may replace the other.
+    pub fn put_ai_answer(
         &self,
-        query: &str,
+        name: &str,
         specs: &FilamentSpecs,
         ttl_days: i64,
     ) -> Result<(), String> {
-        match self.get(query) {
-            Ok(Some(kept)) if kept.extraction_confidence >= specs.extraction_confidence => Ok(()),
-            _ => self.put(query, specs, ttl_days),
-        }
+        self.put(&ai_key(name), specs, ttl_days)
     }
 
     /// Delete all expired entries from the cache.
@@ -154,6 +164,11 @@ fn normalize_query(query: &str) -> String {
         .split_whitespace()
         .collect::<Vec<&str>>()
         .join(" ")
+}
+
+/// The cache entry for the AI's own answer about `name`.
+fn ai_key(name: &str) -> String {
+    format!("ai-knowledge: {name}")
 }
 
 #[cfg(test)]
@@ -379,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn a_weaker_answer_does_not_replace_a_better_one() {
+    fn a_page_result_and_the_ais_answer_are_both_kept() {
         let dir = TempDir::new().unwrap();
         let cache = FilamentCache::new(&dir.path().join("cache.db")).unwrap();
         let answer = |name: &str, confidence: f32| {
@@ -387,14 +402,15 @@ mod tests {
             specs.extraction_confidence = confidence;
             specs
         };
-        cache.put("PLA", &answer("Page", 0.6), 30).unwrap();
+        let asked = || cache.get_for_ai("PLA").unwrap().map(|s| s.serial);
+        cache.put("PLA", &answer("Page", 0.5), 30).unwrap();
+        assert_eq!(asked(), None, "a weak page result");
         cache
-            .put_if_better("pla", &answer("Guess", 0.3), 30)
+            .put_ai_answer("pla", &answer("Guess", 0.6), 30)
             .unwrap();
         assert_eq!(cache.get("PLA").unwrap().unwrap().serial, "Page");
-        cache
-            .put_if_better("pla", &answer("Guess", 0.65), 30)
-            .unwrap();
-        assert_eq!(cache.get("PLA").unwrap().unwrap().serial, "Guess");
+        assert_eq!(asked().as_deref(), Some("Guess"));
+        cache.put("PLA", &answer("Good page", 0.7), 30).unwrap();
+        assert_eq!(asked().as_deref(), Some("Good page"));
     }
 }

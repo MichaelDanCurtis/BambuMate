@@ -381,18 +381,14 @@ pub async fn generate_specs_from_ai(
 
     let cached = tokio::task::spawn_blocking(move || {
         let cache = crate::scraper::cache::FilamentCache::new(&db_path_clone)?;
-        cache.get(&cache_key_clone)
+        cache.get_for_ai(&cache_key_clone)
     })
     .await
     .map_err(|e| format!("Cache task panicked: {}", e))?;
 
-    // A weak answer from the web shares the name's cache entry; asking the AI
-    // is how the user gets past it.
     if let Ok(Some(specs)) = cached {
-        if specs.source_url == "ai-knowledge" || specs.extraction_confidence >= 0.7 {
-            info!("Cache hit for AI knowledge query '{}'", cache_key);
-            return Ok(specs);
-        }
+        info!("Cache hit for AI knowledge query '{}'", cache_key);
+        return Ok(specs);
     }
 
     // Generate from AI knowledge
@@ -409,8 +405,7 @@ pub async fn generate_specs_from_ai(
     let store_specs = specs.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if let Ok(cache) = crate::scraper::cache::FilamentCache::new(&db_path) {
-            // A guess must not replace a better page result under the same name.
-            let _ = cache.put_if_better(&store_key, &store_specs, 30);
+            let _ = cache.put_ai_answer(&store_key, &store_specs, 30);
         }
     })
     .await;
