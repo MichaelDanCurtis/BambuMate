@@ -14,18 +14,27 @@ pub mod tools;
 pub mod types;
 pub mod validate;
 
-/// Starts the CLI in a process group of its own, for [`kill_tree`].
-fn own_group(cmd: &mut tokio::process::Command) {
+/// The command for an agent's CLI at `bin`, which talks over stdin and
+/// stdout. It gets a process group of its own, for [`kill_tree`].
+fn cli_command(bin: &std::path::Path) -> tokio::process::Command {
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.env("PATH", locate::child_path_env(bin))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    #[cfg(not(unix))]
-    let _ = cmd;
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd
 }
 
 /// Kills an agent process and what it started, except a command the CLI put
 /// in another process group itself. Doesn't wait for them to exit.
 fn kill_tree(child: &mut tokio::process::Child) {
-    // A CLI started with `own_group` leads a group with its pid as the id.
+    // A CLI from `cli_command` leads a group with its pid as the id.
     // For any other child there is no such group, and this does nothing.
     #[cfg(unix)]
     if let Some(pid) = child.id() {
@@ -79,6 +88,23 @@ you cannot fix, say so plainly instead of improvising a workaround.";
 #[cfg(test)]
 mod tests {
     use super::AGENT_INSTRUCTIONS;
+
+    /// A shell started the way the CLIs are, running a command as they do:
+    /// killing only the shell would leave the `sleep` behind. Returns it with
+    /// the process IDs of both.
+    #[cfg(unix)]
+    pub(crate) async fn shell_with_child() -> (tokio::process::Child, [u32; 2]) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut cmd = super::cli_command(std::path::Path::new("/bin/sh"));
+        let mut child = cmd
+            .args(["-c", "sleep 60 & echo $!; wait"])
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        let started = out.next_line().await.unwrap().unwrap().parse().unwrap();
+        let pid = child.id().unwrap();
+        (child, [pid, started])
+    }
 
     /// `sleep 60` exits on its own only long after this gives up.
     #[cfg(unix)]

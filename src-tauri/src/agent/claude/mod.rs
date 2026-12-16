@@ -7,7 +7,6 @@ pub mod stream;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -48,23 +47,14 @@ impl ClaudeSpawner for ProcessSpawner {
 
     fn spawn(&self, launch: &ClaudeLaunch, cwd: &Path) -> Result<SpawnedClaude, String> {
         let bin = super::locate::locate("claude").ok_or("claude CLI not found")?;
-        let mut cmd = tokio::process::Command::new(&bin);
-        cmd.args(&launch.args)
-            .current_dir(cwd)
-            .env("PATH", super::locate::child_path_env(&bin))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let mut cmd = super::cli_command(&bin);
+        cmd.args(&launch.args).current_dir(cwd);
         for k in &launch.env_remove {
             cmd.env_remove(k);
         }
         for (k, v) in &launch.env_set {
             cmd.env(k, v);
         }
-        super::own_group(&mut cmd);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to start claude: {e}"))?;
@@ -888,16 +878,7 @@ mod tests {
     #[tokio::test]
     async fn quitting_kills_the_process_and_removes_its_launch_files() {
         let (mut p, mut cli) = fake_cli();
-        // Like the CLI running a shell command: killing only the direct child
-        // would leave the `sleep` behind.
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.args(["-c", "sleep 60 & echo $!; wait"])
-            .stdout(Stdio::piped());
-        crate::agent::own_group(&mut cmd);
-        let mut child = cmd.spawn().unwrap();
-        let pid = child.id().unwrap();
-        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
-        let started: u32 = out.next_line().await.unwrap().unwrap().parse().unwrap();
+        let (child, pids) = crate::agent::tests::shell_with_child().await;
         p.child = Some(child);
         let r = rig(Some("k"), vec![p]);
         r.backend.start_session("s1", r.opts.clone()).await.unwrap();
@@ -908,8 +889,9 @@ mod tests {
         r.backend.shutdown().await;
 
         assert!(!mcp.exists());
-        crate::agent::tests::assert_dies(pid).await;
-        crate::agent::tests::assert_dies(started).await;
+        for pid in pids {
+            crate::agent::tests::assert_dies(pid).await;
+        }
     }
 
     #[tokio::test]
