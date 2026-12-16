@@ -200,7 +200,7 @@ jobs:
   webkit-ui:
     name: WebKit rendering (macos-14)
     runs-on: macos-14
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v4
@@ -234,10 +234,11 @@ jobs:
         run: node css-compat.mjs ../..
 
       # The flow tests and the rail-overlap check in layout.mjs drive the
-      # real wasm build, so build it before them.
+      # real wasm build, so build it before them, with the settings the
+      # released app is built with.
       - name: Build frontend
         if: ${{ !cancelled() }}
-        run: trunk build
+        run: trunk build --release
 
       - name: Overlay geometry
         # Run even when the CSS scan failed: the two checks look for different
