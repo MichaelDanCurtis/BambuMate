@@ -464,10 +464,12 @@ pub async fn test_connection(
                     while let Ok(Some(ClientEvent::Report(b))) =
                         tokio::time::timeout_at(grace, rx.recv()).await
                     {
-                        if let Ok(super::state::Report::Version { model, .. }) =
-                            super::state::parse_report(&b)
-                        {
-                            outcome.model = model;
+                        match super::state::parse_report(&b) {
+                            Ok(super::state::Report::Version { model, .. }) => {
+                                outcome.model = model;
+                            }
+                            Ok(super::state::Report::Status { full: true, .. }) => on_full(b),
+                            _ => {}
                         }
                     }
                     break;
@@ -1038,5 +1040,28 @@ mod tests {
         assert_eq!(out.connection, ConnectionState::Connected);
         assert!(out.got_report);
         assert_eq!(out.model.as_deref(), Some("H2D"));
+    }
+
+    #[tokio::test]
+    async fn a_full_report_after_the_version_answer_is_handed_over() {
+        let serial = unique_serial();
+        let ca = TestCa::new("Test Printer CA");
+        let broker = FakeBroker::start(&ca.leaf(&serial), &serial, CODE, H2D_FULL)
+            .await
+            .with_version_reply(GET_VERSION_H2D);
+        let p = params(&ca, &broker, &serial, CODE, None);
+        // Closed when the test starts, open again before its grace ends.
+        let timing = Timing {
+            pushall_interval: Duration::from_millis(300),
+            ..fast()
+        };
+        assert!(PushallGate::new(&serial, timing.pushall_interval).try_take(Instant::now()));
+        let mut reported = None;
+        let out = test_connection(p, timing, Duration::from_secs(5), |report| {
+            reported = Some(report)
+        })
+        .await;
+        assert!(out.got_report);
+        assert_eq!(reported.as_deref(), Some(H2D_FULL.as_bytes()));
     }
 }

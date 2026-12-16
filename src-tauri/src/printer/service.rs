@@ -540,9 +540,12 @@ struct Inner {
     /// even if it equals that one, so the page settles on it.
     resend: AtomicBool,
     /// The full report the last Test connection read; see
-    /// [`PrinterService::keep_tested_report`]. Never locked together with
-    /// `live`.
+    /// [`PrinterService::keep_tested_report`]. Locked while `live` is, so a
+    /// Save at the same moment finds the report in one place or the other.
     tested: Mutex<Option<TestedReport>>,
+    /// Held while slot assignments are read and shown, so a slow reader
+    /// can't put back an older list. Locked before `live`.
+    showing_assignments: Mutex<()>,
     /// To the sequencer, the only task that starts and ends clients.
     commands: mpsc::UnboundedSender<Command>,
 }
@@ -616,6 +619,7 @@ impl PrinterService {
             dirty,
             resend: AtomicBool::new(false),
             tested: Mutex::new(None),
+            showing_assignments: Mutex::new(()),
             commands,
         });
         tauri::async_runtime::spawn(emit_loop(Arc::downgrade(&inner), dirty_rx));
@@ -720,11 +724,12 @@ impl PrinterService {
     /// The merged report and derived state are kept when the serial is
     /// unchanged; a different printer starts from nothing.
     fn configure(&self, mut config: PrinterConfig, key: Option<ConnKey>) -> u64 {
+        let showing = self.inner.showing_assignments.lock().unwrap();
         let assignments = self.load_assignments(&config.serial);
-        let cloud_sync = cloud_sync_map(&assignments);
-        let tested = self.take_tested_report(&config.serial);
+        let cloud_sync = assignments.as_deref().map(cloud_sync_map);
         let generation = {
             let mut live = self.inner.live.lock().unwrap();
+            let tested = self.take_tested_report(&config.serial);
             let generation = live.generation + 1;
             let same_printer = live
                 .config
@@ -750,10 +755,14 @@ impl PrinterService {
                 live.show_tested(&report);
             }
             live.set_connection(ConnectionState::Connecting);
-            live.assignments = assignments;
-            live.cloud_sync = cloud_sync;
+            // Not read: the same printer keeps its list, another one has none.
+            if let (Some(assignments), Some(cloud_sync)) = (assignments, cloud_sync) {
+                live.assignments = assignments;
+                live.cloud_sync = cloud_sync;
+            }
             generation
         };
+        drop(showing);
         self.announce(&ConnectionState::Connecting);
         generation
     }
@@ -775,18 +784,16 @@ impl PrinterService {
     /// records what the live connection hears, though that is read on top of
     /// this report.
     pub fn keep_tested_report(&self, serial: &str, report: Vec<u8>) {
-        {
-            let mut live = self.inner.live.lock().unwrap();
-            if live.config.as_ref().is_some_and(|c| c.serial == serial) {
-                if live.heard_full {
-                    return;
-                }
-                live.show_tested(&report);
-                drop(live);
-                self.mark_dirty();
-                self.schedule_filament_refresh();
+        let mut live = self.inner.live.lock().unwrap();
+        if live.config.as_ref().is_some_and(|c| c.serial == serial) {
+            if live.heard_full {
                 return;
             }
+            live.show_tested(&report);
+            drop(live);
+            self.mark_dirty();
+            self.schedule_filament_refresh();
+            return;
         }
         *self.inner.tested.lock().unwrap() = Some(TestedReport {
             serial: serial.to_string(),
@@ -796,14 +803,13 @@ impl PrinterService {
     }
 
     /// The kept report, if it is this printer's and no older than the
-    /// `pushall` limit: after that the live connection gets its own.
+    /// `pushall` limit: after that the live connection gets its own. Another
+    /// printer's stays, for when that one is saved.
     fn take_tested_report(&self, serial: &str) -> Option<Vec<u8>> {
-        self.inner
-            .tested
-            .lock()
-            .unwrap()
-            .take()
-            .filter(|t| t.serial == serial && t.at.elapsed() < self.inner.timing.pushall_interval)
+        let mut tested = self.inner.tested.lock().unwrap();
+        tested
+            .take_if(|t| t.serial == serial)
+            .filter(|t| t.at.elapsed() < self.inner.timing.pushall_interval)
             .map(|t| t.report)
     }
 
@@ -1063,7 +1069,9 @@ impl PrinterService {
                 .as_deref()
                 .is_none_or(|id| id.trim().is_empty())
         };
-        let assignments = self.load_assignments(&serial);
+        let Some(assignments) = self.load_assignments(&serial) else {
+            return;
+        };
         for a in assignments.iter().filter(|a| missing(a)) {
             let Some(id) = resolve(a).filter(|id| !id.trim().is_empty()) else {
                 continue;
@@ -1095,21 +1103,22 @@ impl PrinterService {
         RefinementHistory::new(path)
     }
 
-    fn load_assignments(&self, serial: &str) -> Vec<SlotAssignment> {
-        match self.history().and_then(|h| h.list_slot_assignments(serial)) {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!("could not load slot assignments: {e}");
-                Vec::new()
-            }
-        }
+    /// `None` if they can't be read: that is not the same as having none.
+    fn load_assignments(&self, serial: &str) -> Option<Vec<SlotAssignment>> {
+        self.history()
+            .and_then(|h| h.list_slot_assignments(serial))
+            .inspect_err(|e| tracing::warn!("could not load slot assignments: {e}"))
+            .ok()
     }
 
     /// Re-reads `serial`'s assignments. They are dropped if that printer was
     /// replaced or removed while they were read; a reconnect changes nothing
     /// about them.
     fn reload_assignments(&self, serial: &str) {
-        let assignments = self.load_assignments(serial);
+        let _showing = self.inner.showing_assignments.lock().unwrap();
+        let Some(assignments) = self.load_assignments(serial) else {
+            return;
+        };
         let cloud_sync = cloud_sync_map(&assignments);
         {
             let mut live = self.inner.live.lock().unwrap();
@@ -1993,6 +2002,8 @@ mod tests {
         svc.keep_tested_report("0948SV000000099", H2D_FULL.as_bytes().to_vec());
         svc.configure_for_test(config());
         assert!(svc.view().state.is_none(), "another printer's report");
+        svc.configure_for_test(config_for("0948SV000000099"));
+        assert!(svc.view().state.is_some(), "kept for its own printer");
 
         let (svc, _rec) = service(&dir);
         svc.keep_tested_report(SERIAL, H2D_FULL.as_bytes().to_vec());
@@ -2005,6 +2016,79 @@ mod tests {
         let merged = svc.view().state.unwrap();
         assert_eq!(merged.mc_percent, Some(7), "deltas land on top of it");
         assert_eq!(merged.ams_units, full.ams_units);
+    }
+
+    #[tokio::test]
+    async fn a_save_while_the_tested_report_arrives_still_gets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        // Both sides wait here, the save first.
+        let held = svc.inner.tested.lock().unwrap();
+        let save = {
+            let svc = svc.clone();
+            std::thread::spawn(move || svc.configure_for_test(config()))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let test = {
+            let svc = svc.clone();
+            std::thread::spawn(move || {
+                svc.keep_tested_report(SERIAL, H2D_FULL.as_bytes().to_vec());
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+        save.join().unwrap();
+        test.join().unwrap();
+        assert!(svc.view().state.is_some());
+    }
+
+    #[tokio::test]
+    async fn assignments_that_cannot_be_read_stay_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        svc.configure_for_test(config());
+        svc.assign_slot(0, 0, "Acme PLA", Some("P4d6ae04"), None)
+            .unwrap();
+        std::fs::write(dir.path().join("history.db"), "not a database").unwrap();
+        let count = || svc.inner.live.lock().unwrap().assignments.len();
+        svc.refresh_assignments();
+        assert_eq!(count(), 1, "a failed refresh");
+        svc.configure_for_test(config());
+        assert_eq!(count(), 1, "a reconnect");
+        svc.configure_for_test(config_for("0948SV000000099"));
+        assert_eq!(count(), 0, "another printer");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_slow_reload_never_puts_back_older_assignments() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        svc.configure_for_test(config());
+        let preset = dir.path().join("Old.json");
+        svc.assign_slot(0, 0, "Old", None, preset.to_str()).unwrap();
+        // Reading this .info blocks until the test writes it.
+        let info = preset.with_extension("info");
+        let made = std::process::Command::new("mkfifo").arg(&info).status();
+        assert!(made.unwrap().success());
+        let slow = {
+            let svc = svc.clone();
+            std::thread::spawn(move || svc.reload_assignments(SERIAL))
+        };
+        // Opens only once the slow reload has its rows and reads the file.
+        let mut pipe = std::fs::OpenOptions::new().write(true).open(&info).unwrap();
+        let assign = {
+            let svc = svc.clone();
+            std::thread::spawn(move || svc.assign_slot(0, 0, "New", None, None).map(|_| ()))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        pipe.write_all(b"setting_id = x\n").unwrap();
+        drop(pipe);
+        slow.join().unwrap();
+        assign.join().unwrap().unwrap();
+        let live = svc.inner.live.lock().unwrap();
+        assert_eq!(live.assignments[0].preset_name, "New");
     }
 
     #[tokio::test]
