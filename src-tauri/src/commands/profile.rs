@@ -784,6 +784,26 @@ const VARIANT_TEXT_KEYS: &[&str] = &[
 /// The one list whose values have commas of their own, as in "0.5,1".
 const CURVE_KEY: &str = "filament_prime_tower_speed_factor_curve";
 
+/// The fields Bambu Studio reads as whole numbers: "220.5" would print at 220.
+fn is_whole_number_key(key: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "additional_cooling_fan_speed",
+        "close_fan_the_first_x_layers",
+        "fan_cooling_layer_time",
+        "fan_max_speed",
+        "fan_min_speed",
+        "nozzle_temperature_range_high",
+        "nozzle_temperature_range_low",
+        "overhang_fan_speed",
+        "slow_down_layer_time",
+        "temperature_vitrification",
+    ];
+    let every_layer = key.strip_suffix("_initial_layer").unwrap_or(key);
+    KEYS.contains(&key)
+        || every_layer == "nozzle_temperature"
+        || every_layer.ends_with("_plate_temp")
+}
+
 /// Numbers and switches as the text Bambu Studio's presets hold.
 fn as_preset_text(value: serde_json::Value) -> serde_json::Value {
     match value {
@@ -836,19 +856,29 @@ fn in_field_shape(
         }
         _ => Vec::new(),
     };
+    let whole = is_whole_number_key(key);
+    // What may be saved; a value from before may be anything.
+    let is_whole = |p: &str| p.trim_end_matches('%').parse::<u16>().is_ok();
+    let is_usable = |p: &str| is_value(p) && (!whole || p == "nil" || is_whole(p));
     // "nil" or nothing doesn't say what the field is for.
     let holds_numbers = key != CURVE_KEY
-        && (old.iter().any(|v| is_number(v))
+        && (whole
+            || old.iter().any(|v| is_number(v))
             || (is_variant_key(key) && !VARIANT_TEXT_KEYS.contains(&key)));
     let text = match &new {
         serde_json::Value::String(text) => text,
         serde_json::Value::Array(items) => {
             let fits = |v: &serde_json::Value| {
                 v.as_str()
-                    .is_some_and(|text| !holds_numbers || is_value(text.trim()))
+                    .is_some_and(|text| !holds_numbers || is_usable(text.trim()))
             };
             if (holds_numbers && items.is_empty()) || !items.iter().all(fits) {
-                return Err(format!("{key} can't hold {new}."));
+                let wanted = if whole {
+                    " It takes whole numbers."
+                } else {
+                    ""
+                };
+                return Err(format!("{key} can't hold {new}.{wanted}"));
             }
             return Ok(new);
         }
@@ -889,6 +919,9 @@ fn in_field_shape(
                 return Err(format!(
                     "\"{text}\" could be one value or several. Write decimals with a point (0.98) and put a space after a comma between values."
                 ));
+            }
+            if !parts.iter().all(|p| is_usable(p)) {
+                return Err(format!("{key} takes whole numbers, not \"{text}\"."));
             }
             if parts.len() == 1 {
                 vec![parts[0]; old.len().max(1)]
@@ -1890,7 +1923,7 @@ mod tests {
         // Studio reads lists of text only.
         let temps = json!(["220", "225"]);
         for (sent, saved) in [
-            (json!([215, 220.5]), json!(["215", "220.5"])),
+            (json!([215, 220]), json!(["215", "220"])),
             (json!(215), json!(["215", "215"])),
         ] {
             let got = keep_field_shape("nozzle_temperature", Some(&temps), sent);
@@ -1911,10 +1944,27 @@ mod tests {
             json!({"a": 1}),
             json!(null),
             json!("nan"),
+            json!(220.5),
+            json!("220.5"),
+            json!("215, 220.5"),
+            json!(["nil", "220.5"]),
         ] {
             let got = keep_field_shape("nozzle_temperature", Some(&temps), bad.clone());
             assert!(got.is_err(), "{bad}");
         }
+        // A decimal from before doesn't let another one in.
+        let old = json!(["220.5"]);
+        let key = "textured_plate_temp_initial_layer";
+        assert!(keep_field_shape(key, Some(&old), json!("60.5")).is_err());
+        assert_eq!(
+            keep_field_shape(key, Some(&old), json!("60")),
+            Ok(json!(["60"]))
+        );
+        let speed = json!(["20"]);
+        assert_eq!(
+            keep_field_shape("slow_down_min_speed", Some(&speed), json!("12.5")),
+            Ok(json!(["12.5"]))
+        );
         let mixed = json!(["nil", "230"]);
         assert_eq!(
             keep_field_shape("nozzle_temperature", Some(&temps), mixed.clone()),
