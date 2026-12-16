@@ -135,7 +135,11 @@ pub async fn printer_test_connection(
     .await?;
     let params = service::client_params(&config, code)?;
     tracing::info!(serial = %config.serial, ip = %config.ip, "testing the printer connection");
-    Ok(client::test_connection(params, Timing::default(), TEST_WAIT).await)
+    let (outcome, report) = client::test_connection(params, Timing::default(), TEST_WAIT).await;
+    if let Some(report) = report {
+        service.keep_tested_report(&config.serial, report);
+    }
+    Ok(outcome)
 }
 
 /// Saves the printer and (re)starts the live connection.

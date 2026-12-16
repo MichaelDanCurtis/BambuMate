@@ -536,6 +536,11 @@ impl CalibrationStore {
         }
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(read_err)?;
+        // As in the print journal. With FULL each commit waits for the disk
+        // while it holds the write lock; on a slow disk a second writer ran
+        // out its busy timeout and the save failed.
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(read_err)?;
         Ok(Self {
             conn,
             root: paths.root.clone(),

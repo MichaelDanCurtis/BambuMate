@@ -379,12 +379,16 @@ fn restarted(job: &WatchedJob, own: Progress, state: &str) -> bool {
 }
 
 /// Follows the progress of a confirmed job and reports when its percent
-/// rose (about one write per point, not one per layer).
+/// rose (about one write per point, not one per layer), and once when the
+/// first layer is done: on a tall print a percent is many layers, and the
+/// first-layer photo is due on layer 2 or 3 only.
 fn advance(job: &mut WatchedJob, own: Progress, state: &str, events: &mut Vec<JournalEvent>) {
     let new = merge_progress(job.progress, own, state);
     if let Some(n) = new {
         let old = job.progress.unwrap_or_default();
-        if n.percent.unwrap_or(0) > old.percent.unwrap_or(0) {
+        let first_layer_done =
+            matches!(n.layer, Some(2..=3)) && old.layer.is_none_or(|layer| layer < 2);
+        if n.percent.unwrap_or(0) > old.percent.unwrap_or(0) || first_layer_done {
             events.push(JournalEvent::Progress {
                 key: job.key.clone(),
                 percent: n.percent.unwrap_or(0),
@@ -1954,6 +1958,24 @@ mod tests {
     }
 
     #[test]
+    fn finishing_the_first_layer_is_reported_without_a_percent_tick() {
+        let mut r = report("RUNNING", 1);
+        r.layer_num = Some(1);
+        let (mut w, _) = obs_all(&WatchState::default(), &r, T0);
+        let mut seen = Vec::new();
+        for (i, layer) in [1, 2, 2, 3, 4].into_iter().enumerate() {
+            r.layer_num = Some(layer);
+            let (next, events) = obs_all(&w, &r, T0 + 10 * (i as i64 + 1));
+            w = next;
+            seen.extend(events.into_iter().filter_map(|e| match e {
+                JournalEvent::Progress { percent, layer, .. } => Some((percent, layer)),
+                _ => None,
+            }));
+        }
+        assert_eq!(seen, [(1, Some(2))], "once, though 1 % never changed");
+    }
+
+    #[test]
     fn progress_is_emitted_only_when_the_percent_rises_with_the_current_layer() {
         let mut r = report("RUNNING", 25);
         r.layer_num = Some(40);
@@ -2401,7 +2423,8 @@ mod tests {
         s.diff(json!({"mc_percent": 2}), 1400);
         assert_eq!(
             progress_of(&s.events, &sim_key()),
-            [(1, None), (2, Some(2))]
+            [(1, None), (1, Some(2)), (2, Some(2))],
+            "layer 2 counts at once: the first-layer photo is due"
         );
         assert_eq!(s.kinds(), ["started", "tray", "ended", "started", "tray"]);
     }

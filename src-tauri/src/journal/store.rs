@@ -457,7 +457,14 @@ impl JournalStore {
     /// Records a tray once; `false` when it was already recorded. An entry
     /// that isn't there (any more) gets [`GONE`].
     pub fn add_tray(&self, id: i64, tray: &TrayUse, now: i64) -> Result<bool, String> {
-        let tx = self.conn.unchecked_transaction().map_err(save_err)?;
+        // Immediate: this reads before it writes, and a deferred transaction
+        // fails at once, without the busy timeout, when another connection
+        // commits in between. The watcher reports each tray only once.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(save_err)?;
         if !self.exists(id)? {
             return Err(GONE.to_string());
         }

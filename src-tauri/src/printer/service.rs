@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -523,8 +524,21 @@ struct Inner {
     /// Never locked together with `live`.
     filament: Mutex<FilamentCache>,
     dirty: watch::Sender<u64>,
+    /// A connection event went out since the last view: send the next view
+    /// even if it equals that one, so the page settles on it.
+    resend: AtomicBool,
+    /// The full report the last Test connection read; see
+    /// [`PrinterService::keep_tested_report`]. Never locked together with
+    /// `live`.
+    tested: Mutex<Option<TestedReport>>,
     /// To the sequencer, the only task that starts and ends clients.
     commands: mpsc::UnboundedSender<Command>,
+}
+
+struct TestedReport {
+    serial: String,
+    report: Vec<u8>,
+    at: Instant,
 }
 
 /// One client connection's tasks.
@@ -588,6 +602,8 @@ impl PrinterService {
             live: Mutex::new(Live::empty(0)),
             filament: Mutex::new(FilamentCache::new()),
             dirty,
+            resend: AtomicBool::new(false),
+            tested: Mutex::new(None),
             commands,
         });
         tauri::async_runtime::spawn(emit_loop(Arc::downgrade(&inner), dirty_rx));
@@ -668,6 +684,7 @@ impl PrinterService {
     fn configure(&self, mut config: PrinterConfig, key: Option<ConnKey>) -> u64 {
         let assignments = self.load_assignments(&config.serial);
         let cloud_sync = cloud_sync_map(&assignments);
+        let tested = self.take_tested_report(&config.serial);
         let generation = {
             let mut live = self.inner.live.lock().unwrap();
             let generation = live.generation + 1;
@@ -691,14 +708,53 @@ impl PrinterService {
             }
             live.config = Some(config);
             live.key = key;
+            if live.state.is_none() {
+                if let Some(Ok(Report::Status { print, full })) =
+                    tested.as_deref().map(parse_report)
+                {
+                    let state = live.merger.apply(&print, full);
+                    live.state = Some(state);
+                }
+            }
             live.set_connection(ConnectionState::Connecting);
             live.assignments = assignments;
             live.cloud_sync = cloud_sync;
             generation
         };
-        self.inner.events.connection(&ConnectionState::Connecting);
-        self.mark_dirty();
+        self.announce(&ConnectionState::Connecting);
         generation
+    }
+
+    /// Sends a connection event, and a view after it.
+    fn announce(&self, state: &ConnectionState) {
+        self.inner.events.connection(state);
+        self.inner.resend.store(true, Ordering::SeqCst);
+        self.mark_dirty();
+    }
+
+    /// Keeps the full report Test connection read from printer `serial`.
+    /// The test used up the printer's `pushall`, so a live connection
+    /// started right after it can't ask for a full report for minutes; it
+    /// starts from this one instead of showing nothing. The print journal
+    /// never sees it: it records only what the live connection hears.
+    pub fn keep_tested_report(&self, serial: &str, report: Vec<u8>) {
+        *self.inner.tested.lock().unwrap() = Some(TestedReport {
+            serial: serial.to_string(),
+            report,
+            at: Instant::now(),
+        });
+    }
+
+    /// The kept report, if it is this printer's and no older than the
+    /// `pushall` limit: after that the live connection gets its own.
+    fn take_tested_report(&self, serial: &str) -> Option<Vec<u8>> {
+        self.inner
+            .tested
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|t| t.serial == serial && t.at.elapsed() < self.inner.timing.pushall_interval)
+            .map(|t| t.report)
     }
 
     /// Disconnects and forgets the printer's live state. The client gets
@@ -768,8 +824,7 @@ impl PrinterService {
             start: None,
             done,
         });
-        self.inner.events.connection(&ConnectionState::Disconnected);
-        self.mark_dirty();
+        self.announce(&ConnectionState::Disconnected);
     }
 
     pub fn connection(&self) -> ConnectionState {
@@ -811,7 +866,9 @@ impl PrinterService {
     /// (see [`runs`](Self::runs)): answers from the live connection instead
     /// of opening a second MQTT session to the printer. Waits up to `wait`
     /// for the live connection to settle: connected with a report, or a
-    /// failure. `None` when `request` isn't the running printer.
+    /// failure. `None` when `request` isn't the running printer, or when
+    /// the live connection had already failed: that says nothing about the
+    /// printer now, and there is no session to be second to.
     pub async fn live_test(
         &self,
         request: &PrinterConfig,
@@ -819,6 +876,10 @@ impl PrinterService {
         wait: Duration,
     ) -> Option<TestOutcome> {
         if !self.runs(request, typed_code) {
+            return None;
+        }
+        let before = self.connection();
+        if before == ConnectionState::Unreachable || before.needs_user() {
             return None;
         }
         let deadline = tokio::time::Instant::now() + wait;
@@ -1151,8 +1212,7 @@ impl PrinterService {
                 ClientEvent::Connection(state) => {
                     live.set_connection(state.clone());
                     drop(live);
-                    self.inner.events.connection(&state);
-                    self.mark_dirty();
+                    self.announce(&state);
                     return;
                 }
                 ClientEvent::CaVerified => {
@@ -1217,8 +1277,7 @@ impl PrinterService {
             }
             live.set_connection(ConnectionState::Disconnected);
         }
-        self.inner.events.connection(&ConnectionState::Disconnected);
-        self.mark_dirty();
+        self.announce(&ConnectionState::Disconnected);
     }
 
     /// Whether a client of `generation` that ended on its own should be
@@ -1404,8 +1463,10 @@ fn live_serial(live: &Live) -> Option<String> {
 }
 
 /// Emits the view after each change, then waits, so bursts of reports
-/// collapse into at most two events a second.
+/// collapse into at most two events a second. A report that changes nothing
+/// the page shows (the printer sends one about every second) emits nothing.
 async fn emit_loop(inner: Weak<Inner>, mut dirty: watch::Receiver<u64>) {
+    let mut last: Option<PrinterView> = None;
     while dirty.changed().await.is_ok() {
         let Some(inner) = inner.upgrade() else {
             return;
@@ -1414,7 +1475,13 @@ async fn emit_loop(inner: Weak<Inner>, mut dirty: watch::Receiver<u64>) {
             inner: inner.clone(),
         }
         .view();
-        inner.events.state(&view);
+        // Cleared after the view is read: a connection event in between
+        // marks the view dirty again and sends one more.
+        let resend = inner.resend.swap(false, Ordering::SeqCst);
+        if resend || last.as_ref() != Some(&view) {
+            inner.events.state(&view);
+            last = Some(view);
+        }
         drop(inner);
         tokio::time::sleep(EMIT_INTERVAL).await;
     }
@@ -1433,7 +1500,7 @@ mod tests {
     use crate::printer::testbroker::FakeBroker;
     use crate::printer::tls::testpki::TestCa;
     use crate::slicer::settings::{tests::fake_bambu_root, PresetCache};
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     // The pushall limit is process-wide per serial, and the client tests
     // number their serials `0948AB…`; a separate prefix keeps these tests
@@ -1836,6 +1903,72 @@ mod tests {
         );
         svc.stop();
         assert_eq!(svc.live_test(&config_for(serial), None, wait).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_test_after_a_live_failure_is_a_real_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        let serial = "0948SV000000015";
+        let ca = TestCa::new("Test Printer CA");
+        let broker = FakeBroker::start(&ca.leaf(serial), serial, "12345678", H2D_FULL).await;
+        svc.start_with(
+            config_for(serial),
+            broker_params(&ca, &broker, serial, "wrong"),
+        );
+        wait_for(|| svc.connection() == ConnectionState::AuthFailed).await;
+        assert!(svc.runs(&config_for(serial), None));
+        assert_eq!(
+            svc.live_test(&config_for(serial), None, Duration::from_secs(5))
+                .await,
+            None,
+            "the old failure is not the answer"
+        );
+        svc.stop();
+    }
+
+    #[tokio::test]
+    async fn the_first_start_shows_the_report_the_test_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        svc.keep_tested_report("0948SV000000099", H2D_FULL.as_bytes().to_vec());
+        svc.configure_for_test(config());
+        assert!(svc.view().state.is_none(), "another printer's report");
+
+        let (svc, _rec) = service(&dir);
+        svc.keep_tested_report(SERIAL, H2D_FULL.as_bytes().to_vec());
+        let generation = svc.configure_for_test(config());
+        let full = svc.view().state.expect("the test's report");
+        svc.handle_event(
+            generation,
+            ClientEvent::Report(H2D_DELTA_PROGRESS.as_bytes().to_vec()),
+        );
+        let merged = svc.view().state.unwrap();
+        assert_eq!(merged.mc_percent, Some(7), "deltas land on top of it");
+        assert_eq!(merged.ams_units, full.ams_units);
+    }
+
+    #[tokio::test]
+    async fn a_report_that_changes_nothing_emits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, rec) = service(&dir);
+        let generation = svc.configure_for_test(config());
+        let report = |body: &str| ClientEvent::Report(body.as_bytes().to_vec());
+        svc.handle_event(generation, report(H2D_FULL));
+        svc.handle_event(generation, report(H2D_DELTA_PROGRESS));
+        let percent = |v: &PrinterView| v.state.as_ref().and_then(|s| s.mc_percent);
+        let last_is_7 = || rec.states.lock().unwrap().last().and_then(percent) == Some(7);
+        wait_for(last_is_7).await;
+        let sent = rec.states.lock().unwrap().len();
+        svc.handle_event(generation, report(H2D_DELTA_PROGRESS));
+        tokio::time::sleep(EMIT_INTERVAL * 3).await;
+        assert_eq!(rec.states.lock().unwrap().len(), sent);
+        // A connection event is always followed by a view.
+        svc.handle_event(
+            generation,
+            ClientEvent::Connection(ConnectionState::Connecting),
+        );
+        wait_for(|| rec.states.lock().unwrap().len() > sent).await;
     }
 
     #[tokio::test]
