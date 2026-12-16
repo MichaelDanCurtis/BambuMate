@@ -177,6 +177,15 @@ pub(crate) fn with_first_value(
     let shown_names = list(read, FILAMENT_VARIANT_NAMES).unwrap_or_default();
     let own_names = list(own, FILAMENT_VARIANT_NAMES).unwrap_or_else(|| shown_names.clone());
     let named = merges_by_variant(key) && shown_names.len() == shown.len();
+    if !named
+        && own_values
+            .as_ref()
+            .is_some_and(|own| own.len() > shown.len())
+    {
+        return Err(format!(
+            "{key}: this preset's values don't match its parent's nozzles, so it isn't clear which one to change."
+        ));
+    }
     let slots: Vec<Option<usize>> = if named {
         own_names
             .iter()
@@ -981,6 +990,14 @@ mod tests {
             typed(&retraction, "filament_retraction_length", "0.8"),
             Some(json!(["0.8", "0.8"]))
         );
+
+        // The parent has one value for two nozzles: nothing is cut off.
+        let short = preset(json!({
+            "filament_extruder_variant": ["Standard", "High Flow"],
+            "filament_flow_ratio": ["0.98"],
+        }));
+        let two = preset(json!({"filament_flow_ratio": ["1.01", "1.02"]}));
+        assert!(with_first_value(&two, &short, &two, "filament_flow_ratio", "1.03").is_err());
 
         // The file lists only the other variant: the form changes that one,
         // and advice about the first has no place to go.

@@ -112,7 +112,7 @@ pub fn backup_profile(profile_path: &Path) -> Result<PathBuf> {
         let suffix = if n == 1 {
             String::new()
         } else {
-            format!("_{n:02}")
+            format!("_{n:04}")
         };
         let path = backup_dir.join(format!("{stem}_{timestamp}{suffix}.json"));
         match std::fs::File::create_new(&path) {
