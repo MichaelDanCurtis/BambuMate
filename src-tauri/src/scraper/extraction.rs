@@ -1295,15 +1295,21 @@ mod tests {
     /// of the length the timeout message names.
     #[tokio::test]
     async fn no_connection_is_not_called_a_slow_answer() {
-        let client = reqwest::Client::new();
-        let refused = client.get("http://127.0.0.1:1/").send().await;
-        let refused = cloud_send_error("LLM API", "kimi", &refused.unwrap_err());
-        assert!(refused.contains("can't reach kimi"), "{refused}");
-
-        // Accepts the connection and never answers.
+        // Takes connections and never says anything: over HTTPS the
+        // connection isn't complete, over HTTP only the answer is missing.
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/", silent.local_addr().unwrap());
-        let slow = client.get(url).timeout(Duration::from_millis(50)).send();
+        let addr = silent.local_addr().unwrap();
+        let build = || reqwest::Client::builder().no_proxy();
+
+        let hasty = build().connect_timeout(Duration::from_millis(50));
+        let late = hasty.build().unwrap().get(format!("https://{addr}/"));
+        let late = late.send().await.unwrap_err();
+        assert!(late.is_connect() && late.is_timeout(), "{late:?}");
+        let late = cloud_send_error("LLM API", "kimi", &late);
+        assert!(late.contains("can't reach kimi"), "{late}");
+
+        let slow = build().build().unwrap().get(format!("http://{addr}/"));
+        let slow = slow.timeout(Duration::from_millis(50)).send();
         let slow = cloud_send_error("LLM API", "kimi", &slow.await.unwrap_err());
         assert!(slow.contains("timeout after 180s"), "{slow}");
     }
