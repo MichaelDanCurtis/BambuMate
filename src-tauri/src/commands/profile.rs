@@ -712,8 +712,9 @@ pub fn delete_profile(path: String) -> Result<(), String> {
 ///
 /// A list of numbers takes numbers, split on commas; one number typed over
 /// several sets them all, which keeps one value per nozzle variant. The
-/// printer list splits on commas too. Any other text is one value, commas
-/// and all, repeated where the list had several; see [`text_values`].
+/// printer list and the material split on commas too. Any other text is one
+/// value, commas and all, repeated where the list had several; see
+/// [`text_values`].
 ///
 /// A number with a comma inside, such as "0,98", is refused: it could be a
 /// decimal comma or two values, and guessing wrong would ruin a print.
@@ -726,6 +727,8 @@ pub(crate) fn keep_field_shape(
     current: Option<&serde_json::Value>,
     new: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let current = current.cloned().map(as_preset_text);
+    let current = current.as_ref();
     let value = in_field_shape(key, current, as_preset_text(new))?;
     let holds_nil = |v: &serde_json::Value| match v {
         serde_json::Value::Array(items) => items.iter().any(|i| i == "nil"),
@@ -745,8 +748,8 @@ fn is_variant_key(key: &str) -> bool {
     FILAMENT_VARIANT_KEYS.contains(&key) || FILAMENT_OVERRIDE_KEYS.contains(&key)
 }
 
-/// The fields that hold plain text in Bambu Studio's presets. All others
-/// hold a list.
+/// The fields that hold plain text in Bambu Studio's presets, which a list
+/// can make unreadable. All others hold a list.
 fn is_plain_text_key(key: &str) -> bool {
     const KEYS: &[&str] = &[
         "base_id",
@@ -754,7 +757,6 @@ fn is_plain_text_key(key: &str) -> bool {
         "filament_contact_safe",
         "filament_emission_safe",
         "filament_id",
-        "filament_idle_travel_cooling_enabled",
         "filament_ingredients_safe",
         "filament_notes",
         "from",
@@ -804,6 +806,16 @@ fn in_field_shape(
     current: Option<&serde_json::Value>,
     new: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if is_plain_text_key(key) {
+        return match &new {
+            serde_json::Value::String(_) => Ok(new),
+            serde_json::Value::Array(items) => match items.as_slice() {
+                [text @ serde_json::Value::String(_)] => Ok(text.clone()),
+                _ => Err(format!("{key} holds one text, not a list.")),
+            },
+            _ => Err(format!("{key} holds text.")),
+        };
+    }
     let serde_json::Value::String(text) = &new else {
         return Ok(new);
     };
@@ -813,7 +825,6 @@ fn in_field_shape(
         Some(serde_json::Value::Array(old)) => {
             old.iter().map(|v| v.as_str().unwrap_or_default()).collect()
         }
-        _ if is_plain_text_key(key) => return Ok(new),
         // Saved as plain text by an earlier version, as the page showed it.
         Some(serde_json::Value::String(old)) => {
             let parts = comma_parts(old);
@@ -828,6 +839,18 @@ fn in_field_shape(
     let parts = comma_parts(text);
     let values = if key == "compatible_printers" {
         parts
+    } else if key == "filament_type" {
+        match parts.as_slice() {
+            [] => return Err("Enter a value. Press Escape to keep the old one.".to_string()),
+            [one] => {
+                let shown = match current {
+                    Some(serde_json::Value::String(old)) => comma_parts(old).len(),
+                    _ => old.len(),
+                };
+                vec![*one; shown.max(1)]
+            }
+            _ => parts,
+        }
     } else if key == CURVE_KEY || !old.iter().all(|v| is_value(v)) {
         text_values(text.trim(), &old)
     } else {
@@ -1747,6 +1770,42 @@ mod tests {
     }
 
     #[test]
+    fn the_material_is_one_word_per_value() {
+        use super::keep_field_shape;
+        use serde_json::json;
+        let two = json!(["PETG", "PETG"]);
+        for (old, typed, saved) in [
+            (&two, "PLA, PETG", json!(["PLA", "PETG"])),
+            (&two, "PLA,PLA", json!(["PLA", "PLA"])),
+            (&two, "PLA", json!(["PLA", "PLA"])),
+            (&json!("PETG, PETG"), "PLA, PLA", json!(["PLA", "PLA"])),
+            (&json!("PETG, PETG"), "PLA", json!(["PLA", "PLA"])),
+        ] {
+            let got = keep_field_shape("filament_type", Some(old), json!(typed));
+            assert_eq!(got, Ok(saved), "{typed} over {old}");
+        }
+        assert!(keep_field_shape("filament_type", Some(&two), json!("")).is_err());
+    }
+
+    #[test]
+    fn a_plain_text_field_never_becomes_a_list() {
+        use super::keep_field_shape;
+        use serde_json::json;
+        for key in ["description", "filament_notes"] {
+            for old in [None, Some(json!("old")), Some(json!(["old"]))] {
+                let save = |new| keep_field_shape(key, old.as_ref(), new);
+                assert_eq!(
+                    save(json!("dry at 55, then print")),
+                    Ok(json!("dry at 55, then print"))
+                );
+                assert_eq!(save(json!(["dry at 55"])), Ok(json!("dry at 55")));
+                assert!(save(json!(["a", "b"])).is_err());
+                assert!(save(json!(null)).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn a_list_field_saved_as_text_becomes_a_list_again() {
         use super::keep_field_shape;
         use serde_json::json;
@@ -1769,6 +1828,15 @@ mod tests {
             edit("filament_type", Some(json!("PLA")), json!("PETG")),
             json!(["PETG"])
         );
+        // Numbers that an edit by hand left as JSON numbers.
+        let temps = json!([220, 220]);
+        assert_eq!(
+            edit("nozzle_temperature", Some(temps), json!("230, 225")),
+            json!(["230", "225"])
+        );
+        let flow = json!([0.95]);
+        assert!(keep_field_shape("filament_flow_ratio", Some(&flow), json!("0,98")).is_err());
+
         // These are plain text in every preset.
         for key in [
             "name",
@@ -1823,9 +1891,9 @@ mod tests {
         let temps = json!(["220", "225"]);
         assert!(keep_field_shape("nozzle_temperature", Some(&temps), json!(" ")).is_err());
         assert!(keep_field_shape("nozzle_temperature", Some(&temps), json!("hot")).is_err());
-        let notes = json!(["old"]);
+        let vendor = json!(["old"]);
         assert_eq!(
-            keep_field_shape("filament_notes", Some(&notes), json!("")),
+            keep_field_shape("filament_vendor", Some(&vendor), json!("")),
             Ok(json!([""]))
         );
         for old in [json!(["0.95"]), json!(["0.95", "0.95"])] {

@@ -3,6 +3,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::commands::FilamentSpecs;
 use crate::commands::{self, TargetPrinterOptions};
+use crate::components::patterns::{StateKind, StateText};
 
 pub const PRINTER_OPTIONS: &[&str] = &[
     "Bambu Lab H2C 0.4 nozzle",
@@ -272,6 +273,9 @@ pub fn SpecsEditor(
             .unwrap_or_default(),
     );
 
+    // Why the form can't be used as it is.
+    let (input_error, set_input_error) = signal::<Option<String>>(None);
+
     // Reset handler
     let do_reset = move |_| {
         let o = &original;
@@ -350,6 +354,7 @@ pub fn SpecsEditor(
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
         );
+        set_input_error.set(None);
         let defaults = target_printer_options.get_untracked();
         set_selected_printer_model.set(defaults.default_printer_model);
         set_selected_nozzle_sizes.set(vec![defaults.default_nozzle_size]);
@@ -365,10 +370,13 @@ pub fn SpecsEditor(
         edited.brand = brand.get();
         edited.material = material.get();
 
-        // Parse helpers
-        let parse_u16 = |s: &str| -> Option<u16> { s.trim().parse().ok() };
-        let parse_u8 = |s: &str| -> Option<u8> { s.trim().parse().ok() };
-        let parse_f32 = |s: &str| -> Option<f32> { s.trim().parse().ok() };
+        // An empty field means "not given". Text that can't be read must not
+        // look the same: it would be dropped without a word.
+        let problem = std::cell::RefCell::new(None);
+        let parse_u16 = |s: &str| read_spec::<u16>(s, Some(u16::MAX), &problem);
+        let parse_u8 = |s: &str| read_spec::<u8>(s, Some(u8::MAX), &problem);
+        let parse_percent = |s: &str| read_spec::<u8>(s, Some(100), &problem);
+        let parse_f32 = |s: &str| read_spec::<f32>(s, None, &problem);
 
         // The form has one field per plate. In a preset that exists, the first
         // layer keeps its own temperature unless that field was changed.
@@ -416,11 +424,11 @@ pub fn SpecsEditor(
         edited.filament_flow_ratio = parse_f32(&filament_flow_ratio.get());
         edited.pressure_advance = parse_f32(&pressure_advance.get());
         edited.max_speed_mm_s = parse_u16(&max_speed_mm_s.get());
-        edited.fan_min_speed = parse_u8(&fan_min_speed.get());
-        edited.fan_max_speed = parse_u8(&fan_max_speed.get());
-        edited.overhang_fan_speed = parse_u8(&overhang_fan_speed.get());
+        edited.fan_min_speed = parse_percent(&fan_min_speed.get());
+        edited.fan_max_speed = parse_percent(&fan_max_speed.get());
+        edited.overhang_fan_speed = parse_percent(&overhang_fan_speed.get());
         edited.close_fan_the_first_x_layers = parse_u8(&close_fan_first_layers.get());
-        edited.additional_cooling_fan_speed = parse_u8(&additional_cooling_fan_speed.get());
+        edited.additional_cooling_fan_speed = parse_percent(&additional_cooling_fan_speed.get());
         edited.slow_down_layer_time = parse_u8(&slow_down_layer_time.get());
         edited.slow_down_min_speed = parse_u16(&slow_down_min_speed.get());
         edited.retraction_distance_mm = parse_f32(&retraction_distance_mm.get());
@@ -430,6 +438,13 @@ pub fn SpecsEditor(
         edited.diameter_mm = parse_f32(&diameter_mm.get());
         edited.filament_cost = parse_f32(&filament_cost.get());
         edited.temperature_vitrification = parse_u16(&temperature_vitrification.get());
+
+        let problem = problem.into_inner();
+        let stop = problem.is_some();
+        set_input_error.set(problem);
+        if stop {
+            return;
+        }
 
         let nozzles = selected_nozzle_sizes.get();
         if nozzles.is_empty() {
@@ -578,10 +593,14 @@ pub fn SpecsEditor(
                         "Lowest safe nozzle temp. Below this, extrusion becomes unreliable. Sets the low end of the BS temp slider.")}
                     {spec_input("Nozzle Max", "C", nozzle_temp_max, set_nozzle_temp_max,
                         "Highest safe nozzle temp. Above this, the material may degrade or produce fumes. Sets the high end of the BS temp slider.")}
-                    {spec_input("Bed Min", "C", bed_temp_min, set_bed_temp_min,
-                        "Lowest useful bed temp. Used for cool/textured plates that need less heat.")}
-                    {spec_input("Bed Max", "C", bed_temp_max, set_bed_temp_max,
-                        "Highest useful bed temp. Used for hot/engineering plates.")}
+                    // A preset that exists has no such fields: they would only
+                    // repeat the cool and the hot plate's.
+                    <Show when=move || show_printer>
+                        {spec_input("Bed Min", "C", bed_temp_min, set_bed_temp_min,
+                            "Lowest useful bed temp. Used for cool/textured plates that need less heat.")}
+                        {spec_input("Bed Max", "C", bed_temp_max, set_bed_temp_max,
+                            "Highest useful bed temp. Used for hot/engineering plates.")}
+                    </Show>
                     {spec_input("Hot Plate", "C", hot_plate_temp, set_hot_plate_temp,
                         "Temp for the smooth PEI hot plate. Usually near bed_temp_max. PLA: 55-60, PETG: 70-80, ABS: 100-110.")}
                     {spec_input("Cool Plate", "C", cool_plate_temp, set_cool_plate_temp,
@@ -603,8 +622,11 @@ pub fn SpecsEditor(
                         "Extrusion multiplier (0.90-1.05). Increase if walls look thin/gaps, decrease if blobby/overextruded. Default 0.98. Fine-tune with a single-wall cube test.")}
                     {spec_input("Pressure Advance", "", pressure_advance, set_pressure_advance,
                         "Compensates for pressure buildup in the nozzle. PLA: 0.02-0.06, PETG: 0.01-0.04. Too high causes gaps at corners, too low causes blobs. Tune with a PA calibration print.")}
-                    {spec_input("Max Speed", "mm/s", max_speed_mm_s, set_max_speed_mm_s,
-                        "Maximum print head speed. Usually 100-300 for Bambu printers. Actual speed is limited by max volumetric speed, so this is a secondary limit.")}
+                    // Not a preset field either.
+                    <Show when=move || show_printer>
+                        {spec_input("Max Speed", "mm/s", max_speed_mm_s, set_max_speed_mm_s,
+                            "Maximum print head speed. Usually 100-300 for Bambu printers. Actual speed is limited by max volumetric speed, so this is a secondary limit.")}
+                    </Show>
                 </div>
             </div>
 
@@ -657,6 +679,10 @@ pub fn SpecsEditor(
                 </div>
             </div>
 
+            {move || input_error.get().map(|e| view! {
+                <StateText kind=StateKind::Error message=e />
+            })}
+
             // Actions
             <div class="specs-editor-actions">
                 <button class="btn btn-secondary" disabled=move || busy.get()
@@ -672,6 +698,37 @@ pub fn SpecsEditor(
             </div>
         </div>
     }
+}
+
+/// The number in a field, or `None` when it is empty. Text that can't be used
+/// leaves a message in `problem`, unless an earlier field did. `most` is the
+/// largest whole number the field takes; `None` is a field with decimals.
+fn read_spec<T>(
+    text: &str,
+    most: Option<T>,
+    problem: &std::cell::RefCell<Option<String>>,
+) -> Option<T>
+where
+    T: std::str::FromStr + std::fmt::Display + PartialOrd + Default + Into<f64> + Copy,
+{
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let value = text.parse().ok().filter(|v: &T| {
+        let number: f64 = (*v).into();
+        number.is_finite() && *v >= T::default() && most.is_none_or(|most| *v <= most)
+    });
+    if value.is_none() {
+        let wanted = match most {
+            Some(most) => format!("a whole number from 0 to {most}"),
+            None => "a number, with a point for decimals".to_string(),
+        };
+        problem
+            .borrow_mut()
+            .get_or_insert_with(|| format!("\"{text}\" can't be used here. Enter {wanted}."));
+    }
+    value
 }
 
 fn checkbox_checked(ev: &leptos::ev::Event) -> bool {
@@ -718,7 +775,32 @@ fn spec_input(
 
 #[cfg(test)]
 mod tests {
-    use super::decimal;
+    use super::{decimal, read_spec};
+
+    #[test]
+    fn text_that_cannot_be_used_is_not_an_empty_field() {
+        let problem = std::cell::RefCell::new(None);
+        assert_eq!(read_spec::<f32>(" ", None, &problem), None);
+        assert_eq!(read_spec::<f32>(" 0.98 ", None, &problem), Some(0.98));
+        assert_eq!(read_spec::<u8>("100", Some(100), &problem), Some(100));
+        assert_eq!(problem.take(), None);
+
+        for text in ["0,98", "abc", "-1", "nan", "inf", "1e99"] {
+            assert_eq!(read_spec::<f32>(text, None, &problem), None, "{text}");
+            let message = problem.take().unwrap();
+            assert!(
+                message.contains(text) && message.contains("a point"),
+                "{message}"
+            );
+        }
+        assert_eq!(read_spec::<u8>("101", Some(100), &problem), None);
+        assert_eq!(read_spec::<u16>("220.5", Some(u16::MAX), &problem), None);
+        let first = problem.take().unwrap();
+        assert!(
+            first.contains("\"101\"") && first.contains("0 to 100"),
+            "{first}"
+        );
+    }
 
     #[test]
     fn a_value_survives_the_form() {

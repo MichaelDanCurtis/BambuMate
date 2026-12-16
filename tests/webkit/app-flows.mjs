@@ -830,6 +830,7 @@ async function driveApp(browserType, engine, baseUrl) {
       await page.click('.specs-editor button:has-text("Reset")');
       const cost = await field("Cost").inputValue();
       if (cost !== "21.99") throw new Error(`Reset went to ${cost}`);
+      if ((await field("Bed Min").count()) !== 1) throw new Error("Bed Min is gone for a new preset");
       if ((await field("Density").inputValue()) !== "1.24") throw new Error("Reset left the cleared field empty");
       await page.click('.editor-section button:has-text("Generate Profile")');
       await page.waitForSelector(".profile-preview", { timeout: 20000 });
@@ -1194,9 +1195,19 @@ async function driveApp(browserType, engine, baseUrl) {
         await page.click('.pm-actions button:has-text("Edit specs")');
         await field("Cost").waitFor({ timeout: 5000 });
         if ((await field("Flow Ratio").inputValue()) !== "0.954") throw new Error(`flow shows ${await field("Flow Ratio").inputValue()}`);
+        // These would only repeat other fields, or have no place in a preset.
+        for (const label of ["Bed Min", "Bed Max", "Max Speed"]) {
+          if ((await field(label).count()) !== 0) throw new Error(`${label} is offered for a preset that exists`);
+        }
         await field("Cost").fill("24.5");
         await field("Cool Plate").fill("45");
         const before = (await callsOf("save_profile_specs")).length;
+        // Text that isn't a number is refused, not dropped.
+        await field("Flow Ratio").fill("0,98");
+        await page.click('.specs-editor button:has-text("Save Changes")');
+        await page.locator('.specs-editor .nd-state[data-kind="error"]', { hasText: '"0,98"' }).waitFor({ timeout: 5000 });
+        if ((await callsOf("save_profile_specs")).length !== before) throw new Error("saved with a flow it can't read");
+        await field("Flow Ratio").fill("0.954");
         await page.click('.specs-editor button:has-text("Save Changes")');
         await page.waitForFunction((n) => window.__ipc.calls.filter((c) => c.cmd === "save_profile_specs").length > n, before, { timeout: 5000 });
         const { specs: sent, opened } = (await callsOf("save_profile_specs")).at(-1).args;

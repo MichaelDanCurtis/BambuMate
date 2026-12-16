@@ -172,25 +172,15 @@ pub fn apply_spec_edits(
     edited: &FilamentSpecs,
     nozzle_diameter: Option<f32>,
 ) -> bool {
-    // Bed Min and Bed Max have no field of their own: they are filled from
-    // these two plates, so a new one is meant for its plate.
-    let mut edited = edited.clone();
-    if edited.bed_temp_min != opened.bed_temp_min
-        && edited.cool_plate_temp == opened.cool_plate_temp
-    {
-        edited.cool_plate_temp = edited.bed_temp_min;
-        edited.cool_plate_temp_initial_layer = edited.bed_temp_min;
-    }
-    if edited.bed_temp_max != opened.bed_temp_max && edited.hot_plate_temp == opened.hot_plate_temp
-    {
-        edited.hot_plate_temp = edited.bed_temp_max;
-        edited.hot_plate_temp_initial_layer = edited.bed_temp_max;
-    }
-
     let mut changed = false;
-    for (key, new) in edited_fields(opened, &edited) {
+    let mut rename = edited.serial != opened.serial;
+    for (key, new) in edited_fields(opened, edited) {
+        rename |= matches!(key, "filament_vendor" | "filament_type");
         let mut field = FilamentProfile::from_map(serde_json::Map::new());
-        let count = if matches!(key, "filament_type" | "filament_vendor") {
+        let count = if matches!(
+            key,
+            "filament_type" | "filament_vendor" | "filament_diameter"
+        ) {
             1
         } else {
             2
@@ -218,25 +208,25 @@ pub fn apply_spec_edits(
         }
     }
 
-    // Recompose the full name, preserving the " @printer" suffix. A preset
-    // that leaves its brand or material to its parent has no such name.
-    let identity = |specs: &FilamentSpecs| {
-        (
-            specs.brand.clone(),
-            specs.material.clone(),
-            specs.serial.clone(),
-        )
-    };
-    let named = !edited.brand.trim().is_empty() && !edited.material.trim().is_empty();
-    if named && identity(&edited) != identity(opened) {
+    // Recompose the full name, preserving the " @printer" suffix, from what
+    // the preset holds by now: a part the user left alone may have changed
+    // since the form was opened. A preset that leaves its brand or material
+    // to its parent has no such name.
+    let now = extract_specs_from_profile(profile);
+    if rename && !now.brand.trim().is_empty() && !now.material.trim().is_empty() {
         let name = profile.name().unwrap_or("");
         let suffix = name.find(" @").map_or("", |i| &name[i..]);
-        let serial = if edited.serial.is_empty() {
+        let serial = if edited.serial != opened.serial {
+            edited.serial.trim()
+        } else {
+            now.serial.trim()
+        };
+        let serial = if serial.is_empty() {
             String::new()
         } else {
-            format!(" {}", edited.serial)
+            format!(" {serial}")
         };
-        let name = format!("{} {}{serial}{suffix}", edited.brand, edited.material);
+        let name = format!("{} {}{serial}{suffix}", now.brand, now.material);
         profile.set_string("name", name);
         changed = true;
     }
@@ -291,6 +281,7 @@ fn edited_fields(opened: &FilamentSpecs, edited: &FilamentSpecs) -> Vec<(&'stati
         "filament_deretraction_speed": |s| text(s.deretraction_speed_mm_s);
         "filament_bridge_speed": |s| text(s.bridge_speed);
         "filament_density": |s| s.density_g_cm3.map(decimal);
+        "filament_diameter": |s| s.diameter_mm.map(decimal);
         "temperature_vitrification": |s| text(s.temperature_vitrification);
         "filament_cost": |s| s.filament_cost.map(decimal);
     }
@@ -805,15 +796,6 @@ mod tests {
         assert!(!apply_spec_edits(&mut cleared, &shown, &specs, Some(0.4)));
         assert_eq!(cleared.raw(), preset().raw());
 
-        // A new Bed Max is the hot plate's, also on its first layer.
-        let mut hotter = preset();
-        specs = shown.clone();
-        specs.bed_temp_max = Some(95);
-        assert!(apply_spec_edits(&mut hotter, &shown, &specs, Some(0.4)));
-        for key in ["hot_plate_temp", "hot_plate_temp_initial_layer"] {
-            assert_eq!(hotter.get_first_array_value(key), Some("95"), "{key}");
-        }
-
         // What was changed while the form was open stays.
         let mut meanwhile = preset();
         meanwhile
@@ -839,6 +821,67 @@ mod tests {
         );
         assert!(fast.name().unwrap().starts_with("Other PETG"));
         assert!(fast.name().unwrap().ends_with(" @Bambu Lab H2D 0.4 nozzle"));
+    }
+
+    /// Every field of the specs form reaches the preset and is read back.
+    #[test]
+    fn every_edited_spec_is_written_and_read_back() {
+        let specs: FilamentSpecs = serde_json::from_value(json!({
+            "serial": "", "brand": "Acme", "material": "PETG",
+            "nozzle_temp_min": 201, "nozzle_temp_max": 202,
+            "bed_temp_min": 57, "bed_temp_max": 55,
+            "nozzle_temperature": 203, "nozzle_temperature_initial_layer": 204,
+            "hot_plate_temp": 55, "hot_plate_temp_initial_layer": 56,
+            "cool_plate_temp": 57, "cool_plate_temp_initial_layer": 58,
+            "eng_plate_temp": 59, "eng_plate_temp_initial_layer": 60,
+            "textured_plate_temp": 61, "textured_plate_temp_initial_layer": 62,
+            "max_volumetric_speed": 11.5, "filament_flow_ratio": 0.954,
+            "pressure_advance": 0.021,
+            "fan_min_speed": 21, "fan_max_speed": 22, "overhang_fan_speed": 23,
+            "close_fan_the_first_x_layers": 4, "additional_cooling_fan_speed": 25,
+            "slow_down_layer_time": 6, "slow_down_min_speed": 17,
+            "retraction_distance_mm": 0.8, "retraction_speed_mm_s": 31,
+            "deretraction_speed_mm_s": 32, "bridge_speed": 33,
+            "density_g_cm3": 1.27, "diameter_mm": 1.7,
+            "temperature_vitrification": 64, "filament_cost": 24.5,
+            "source_url": "profile", "extraction_confidence": 1.0,
+        }))
+        .unwrap();
+        let empty = FilamentProfile::from_map(serde_json::Map::new());
+        let opened = extract_specs_from_profile(&empty);
+        let mut profile = empty;
+        assert!(apply_spec_edits(&mut profile, &opened, &specs, None));
+        let read = |specs: &FilamentSpecs| serde_json::to_value(specs).unwrap();
+        let (mut back, mut sent) = (read(&extract_specs_from_profile(&profile)), read(&specs));
+        for specs in [&mut back, &mut sent] {
+            // Read from the name, which this preset starts without.
+            specs.as_object_mut().unwrap().remove("serial");
+        }
+        assert_eq!(back, sent);
+        assert_eq!(profile.raw()["filament_diameter"], json!(["1.7"]));
+    }
+
+    #[test]
+    fn a_rename_keeps_the_parts_changed_meanwhile() {
+        let preset = |name: &str, material: &str| {
+            let map =
+                json!({"name": name, "filament_vendor": ["Acme"], "filament_type": [material]});
+            FilamentProfile::from_map(map.as_object().unwrap().clone())
+        };
+        let opened = extract_specs_from_profile(&preset("Acme PLA Basic @X", "PLA"));
+        let mut specs = opened.clone();
+        specs.brand = "Other".into();
+        let mut profile = preset("Acme PLA Matte @X", "PETG");
+        assert!(apply_spec_edits(&mut profile, &opened, &specs, None));
+        assert_eq!(profile.name(), Some("Other PETG Matte @X"));
+
+        // A new serial counts, also with the material emptied.
+        let mut specs = opened.clone();
+        specs.serial = "Silk".into();
+        specs.material = String::new();
+        let mut profile = preset("Acme PLA Basic @X", "PLA");
+        assert!(apply_spec_edits(&mut profile, &opened, &specs, None));
+        assert_eq!(profile.name(), Some("Acme PLA Silk @X"));
     }
 
     #[test]
