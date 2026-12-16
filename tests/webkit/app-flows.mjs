@@ -884,6 +884,7 @@ async function driveApp(browserType, engine, baseUrl) {
         bed_temp_min: 45, bed_temp_max: 60,
         hot_plate_temp: null, hot_plate_temp_initial_layer: null,
         eng_plate_temp: 0, eng_plate_temp_initial_layer: 0,
+        cool_plate_temp: 35, cool_plate_temp_initial_layer: 40,
       });
       await field("Bed Max").fill("80");
       await field("Cost").fill("31.5");
@@ -894,6 +895,8 @@ async function driveApp(browserType, engine, baseUrl) {
       const sent = await sentSpecs();
       const plates = [sent.hot_plate_temp, sent.hot_plate_temp_initial_layer, sent.eng_plate_temp];
       if (String(plates) !== "80,80,0") throw new Error(`the plates went out as ${plates}`);
+      const first = sent.cool_plate_temp_initial_layer;
+      if (first !== 40) throw new Error(`the source's first layer became ${first}`);
 
       // Back and Reset: the plates follow again, unless the user sets one.
       await doneStep("Tune").click();
@@ -1350,6 +1353,57 @@ async function driveApp(browserType, engine, baseUrl) {
       await page.evaluate(() => window.__release("late-read"));
       await page.waitForTimeout(250);
       if ((await nozzle()) !== "245°") throw new Error(`a late read put back ${await nozzle()}`);
+    });
+
+    // The answer to one field's save arrives while the next one is being typed.
+    const saved = { __hold: "first-save", answer: changed("246") };
+    await withFixtures({ read_profile_command: changed("246"), update_profile_field: saved }, async () => {
+      const open = (n) => page.locator("table.profile-fields .field-value span").nth(n).click();
+      const input = page.locator(".field-edit-input");
+      await open(0);
+      await input.fill("Other");
+      await input.press("Enter");
+      await open(1);
+      await input.focus();
+      await input.evaluate((el) => (el.dataset.kept = "1"));
+      await page.evaluate(() => window.__release("first-save"));
+      await page.waitForTimeout(250);
+      if ((await page.locator('.field-edit-input[data-kept="1"]').count()) !== 1) throw new Error("the field being edited was redrawn");
+      await page.keyboard.press("Escape");
+      await shows("246°");
+    });
+
+    // Opened, left and opened again: the first time's answer comes last.
+    const again = { __sequence: [{ __hold: "first-open", answer: changed("232") }, changed("247")] };
+    await withFixtures({ read_profile_command: again }, async () => {
+      const row = (n) => page.locator(".profile-list-item").nth(n).click();
+      await row(0);
+      await row(1);
+      await row(0);
+      await shows("247°");
+      await page.evaluate(() => window.__release("first-open"));
+      await page.waitForTimeout(250);
+      if ((await nozzle()) !== "247°") throw new Error(`the first opening's answer shows ${await nozzle()}`);
+    });
+
+    // A form opened again isn't closed by the save of the one before.
+    const slow = { __hold: "first-form", answer: changed("248") };
+    await withFixtures({ save_profile_specs: slow }, async () => {
+      const cost = page.locator('.specs-editor .spec-field:has(.spec-field-label:text-is("Cost")) input');
+      const openForm = async () => {
+        await page.click('.pm-actions button:has-text("Edit specs")');
+        await cost.waitFor({ timeout: 5000 });
+      };
+      await openForm();
+      await cost.fill("31");
+      await page.click('.specs-editor button:has-text("Save Changes")');
+      await page.locator(".profile-list-item").nth(1).click();
+      await page.locator(".profile-list-item").nth(0).click();
+      await openForm();
+      await page.evaluate(() => window.__release("first-form"));
+      await page.waitForTimeout(250);
+      if ((await cost.count()) !== 1) throw new Error("the save closed a form opened after it");
+      await page.click('.specs-editor button:has-text("Cancel")');
     });
     await page.evaluate(() => window.__emit("agent://ui", { action: "refresh", what: "profiles" }));
     await shows("220°");

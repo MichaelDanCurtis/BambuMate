@@ -312,6 +312,7 @@ pub fn SpecsEditor(
     let (input_error, set_input_error) = signal::<Option<String>>(None);
 
     // Reset handler
+    let given = original.clone();
     let do_reset = move |_| {
         let o = &original;
         set_serial.set(o.serial.clone());
@@ -415,16 +416,7 @@ pub fn SpecsEditor(
         let parse_percent = |s: &str| read_spec::<u8>(s, Some(100), &problem);
         let parse_f32 = |s: &str| read_spec::<f32>(s, None, &problem);
 
-        // The form has one field per plate. In a preset that exists, the first
-        // layer keeps its own temperature unless that field was changed.
-        let first_layer = |now: Option<u16>, was: Option<u16>, was_first: Option<u16>| {
-            if !show_printer && now == was {
-                was_first
-            } else {
-                now
-            }
-        };
-        let was = &specs_for_generate;
+        let was = &given;
 
         edited.nozzle_temp_min = parse_u16(&nozzle_temp_min.get());
         edited.nozzle_temp_max = parse_u16(&nozzle_temp_max.get());
@@ -755,12 +747,25 @@ fn plates_from_bed_range(min: Option<u16>, max: Option<u16>) -> Plates {
 }
 
 /// The plates to change now that the bed range gives `range`: those that still
-/// show what the form filled in. `filled` is brought up to date.
+/// show what the form filled in. `filled` is brought up to date: a plate the
+/// user once set stays theirs.
 fn move_filled(filled: &mut Plates, shown: Plates, range: Plates) -> Plates {
     std::array::from_fn(|i| {
-        let to = range[i].filter(|_| filled[i].is_some() && shown[i] == filled[i])?;
+        filled[i] = filled[i].filter(|_| shown[i] == filled[i]);
+        let to = range[i].filter(|_| filled[i].is_some())?;
         (filled[i].replace(to) != Some(to)).then_some(to)
     })
+}
+
+/// The first layer's temperature for a plate. The form has one field per
+/// plate: the first layer keeps the temperature it had until that field
+/// changes, and then follows it.
+fn first_layer(now: Option<u16>, was: Option<u16>, was_first: Option<u16>) -> Option<u16> {
+    if now == was {
+        was_first
+    } else {
+        now
+    }
 }
 
 /// The number in a field, or `None` when it is empty. Text that can't be used
@@ -853,6 +858,9 @@ mod tests {
         assert_eq!(move_filled(&mut filled, shown, range(0, 80)), [None; 4]);
         let moved = move_filled(&mut filled, shown, range(55, 70));
         assert_eq!(moved, [None, None, Some(55), Some(50)]);
+        // Set back to what the form had filled in: still the user's.
+        let moved = move_filled(&mut filled, all([80, 60, 55, 50]), range(55, 90));
+        assert_eq!(moved, [None; 4]);
     }
 
     #[test]

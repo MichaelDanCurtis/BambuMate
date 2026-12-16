@@ -95,6 +95,7 @@ pub fn ProfileManagementPage() -> impl IntoView {
     let (show_specs_editor, set_show_specs_editor) = signal(false);
     let (editor_specs, set_editor_specs) = signal::<Option<FilamentSpecs>>(None);
     let (specs_loading, set_specs_loading) = signal(false);
+    let (specs_saving, set_specs_saving) = signal(false);
 
     // Whether `path` is still the open profile. An answer for another one is
     // dropped, so a slow read can't show one profile under another's name.
@@ -103,6 +104,10 @@ pub fn ProfileManagementPage() -> impl IntoView {
             .try_with_untracked(|p| p.as_deref() == Some(path))
             .unwrap_or(false)
     };
+
+    // Counts the times a profile was opened: one can be left and opened again.
+    let opening = StoredValue::new(0u32);
+    let same_opening = move |n: u32| opening.try_get_value() == Some(n);
 
     // Whether the user is in the middle of something a redraw would undo.
     let editing = Memo::new(move |_| {
@@ -141,6 +146,19 @@ pub fn ProfileManagementPage() -> impl IntoView {
                 set_detail_error.set(error);
             }
         });
+    };
+    // Shows what a save wrote, which is never older than what is shown. A
+    // redraw would undo an edit started since: the values are read again
+    // after it.
+    let show_saved = move |path: &str, detail| {
+        if !still_open(path) {
+            return;
+        }
+        if editing.try_get_untracked().unwrap_or(true) {
+            missed_refresh.try_set(true);
+        } else {
+            set_selected_detail.set(Some(detail));
+        }
     };
     Effect::new(move |_| {
         if missed_refresh.get() && !editing.get() {
@@ -197,10 +215,12 @@ pub fn ProfileManagementPage() -> impl IntoView {
         set_show_specs_editor.set(false);
         set_editor_specs.set(None);
         missed_refresh.set(false);
+        opening.update_value(|n| *n += 1);
+        let opened = opening.get_value();
 
         spawn_local(async move {
             let answer = commands::read_profile(&path).await;
-            if !still_open(&path) {
+            if !same_opening(opened) {
                 return;
             }
             match answer {
@@ -300,9 +320,7 @@ pub fn ProfileManagementPage() -> impl IntoView {
         spawn_local(async move {
             match commands::update_profile_field(&path, &field, &json_val).await {
                 Ok(detail) => {
-                    if still_open(&path) {
-                        set_selected_detail.set(Some(detail));
-                    }
+                    show_saved(&path, detail);
                     if field == "name" || field == "filament_type" {
                         load_profiles();
                     }
@@ -322,11 +340,12 @@ pub fn ProfileManagementPage() -> impl IntoView {
         set_specs_loading.set(true);
         set_action_error.set(None);
         set_action_success.set(None);
+        let opening = opening.get_value();
 
         spawn_local(async move {
             let answer = commands::extract_specs_from_profile(&path).await;
             set_specs_loading.set(false);
-            if !still_open(&path) {
+            if !same_opening(opening) {
                 return;
             }
             match answer {
@@ -351,15 +370,20 @@ pub fn ProfileManagementPage() -> impl IntoView {
             return;
         };
         set_action_error.set(None);
+        set_specs_saving.set(true);
+        let opening = opening.get_value();
 
         spawn_local(async move {
-            match commands::save_profile_specs(&path, &opened, &specs).await {
+            let answer = commands::save_profile_specs(&path, &opened, &specs).await;
+            set_specs_saving.try_set(false);
+            match answer {
                 Ok(detail) => {
-                    if still_open(&path) {
-                        set_selected_detail.set(Some(detail));
+                    // Not a form opened since.
+                    if same_opening(opening) {
                         set_show_specs_editor.set(false);
                         set_editor_specs.set(None);
                     }
+                    show_saved(&path, detail);
                     set_action_success.set(Some("Profile specs saved".to_string()));
                     // Refresh list in case name changed
                     if let Ok(list) = commands::list_profiles().await {
@@ -620,6 +644,7 @@ pub fn ProfileManagementPage() -> impl IntoView {
                                                                         cancel_label="Cancel"
                                                                         show_printer=false
                                                                         fill_defaults=false
+                                                                        busy=specs_saving
                                                                     />
                                                                 }.into_any();
                                                             }
