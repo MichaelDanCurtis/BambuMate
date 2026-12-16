@@ -459,6 +459,13 @@ impl Live {
         }
     }
 
+    /// Shows the report a Test connection read, without the journal.
+    fn show_tested(&mut self, report: &[u8]) {
+        if let Ok(Report::Status { print, full }) = parse_report(report) {
+            self.state = Some(self.merger.apply(&print, full));
+        }
+    }
+
     /// Feeds one merged report to the journal watcher and queues what it
     /// saw. `fresh` is what the push itself carried. The recorder writes
     /// on its own thread; nothing here waits or touches the database. A
@@ -708,13 +715,8 @@ impl PrinterService {
             }
             live.config = Some(config);
             live.key = key;
-            if live.state.is_none() {
-                if let Some(Ok(Report::Status { print, full })) =
-                    tested.as_deref().map(parse_report)
-                {
-                    let state = live.merger.apply(&print, full);
-                    live.state = Some(state);
-                }
+            if let Some(report) = tested.filter(|_| live.state.is_none()) {
+                live.show_tested(&report);
             }
             live.set_connection(ConnectionState::Connecting);
             live.assignments = assignments;
@@ -732,12 +734,24 @@ impl PrinterService {
         self.mark_dirty();
     }
 
-    /// Keeps the full report Test connection read from printer `serial`.
-    /// The test used up the printer's `pushall`, so a live connection
-    /// started right after it can't ask for a full report for minutes; it
-    /// starts from this one instead of showing nothing. The print journal
-    /// never sees it: it records only what the live connection hears.
+    /// Takes the full report Test connection read from printer `serial`.
+    /// The test used up the printer's `pushall`, so the live connection
+    /// can't ask for a full report for minutes. When this printer is the
+    /// configured one, its state becomes this report, which is newer than
+    /// any full report the live connection had; otherwise it is kept for
+    /// the connection a save would start. The print journal never sees it:
+    /// it records only what the live connection hears.
     pub fn keep_tested_report(&self, serial: &str, report: Vec<u8>) {
+        {
+            let mut live = self.inner.live.lock().unwrap();
+            if live.config.as_ref().is_some_and(|c| c.serial == serial) {
+                live.show_tested(&report);
+                drop(live);
+                self.mark_dirty();
+                self.schedule_filament_refresh();
+                return;
+            }
+        }
         *self.inner.tested.lock().unwrap() = Some(TestedReport {
             serial: serial.to_string(),
             report,
@@ -1946,6 +1960,29 @@ mod tests {
         let merged = svc.view().state.unwrap();
         assert_eq!(merged.mc_percent, Some(7), "deltas land on top of it");
         assert_eq!(merged.ams_units, full.ams_units);
+    }
+
+    #[tokio::test]
+    async fn a_test_after_an_outage_replaces_the_old_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        let generation = svc.configure_for_test(config());
+        for body in [H2D_FULL, H2D_DELTA_PROGRESS] {
+            svc.handle_event(generation, ClientEvent::Report(body.as_bytes().to_vec()));
+        }
+        svc.handle_event(
+            generation,
+            ClientEvent::Connection(ConnectionState::Unreachable),
+        );
+        let percent = || svc.view().state.unwrap().mc_percent;
+        assert_eq!(percent(), Some(7));
+
+        let mut now: serde_json::Value = serde_json::from_str(H2D_FULL).unwrap();
+        now["print"]["mc_percent"] = 64.into();
+        svc.keep_tested_report(SERIAL, now.to_string().into_bytes());
+        assert_eq!(percent(), Some(64));
+        // Nothing is left over to undo a later report.
+        assert!(svc.take_tested_report(SERIAL).is_none());
     }
 
     #[tokio::test]

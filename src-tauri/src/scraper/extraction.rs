@@ -667,7 +667,11 @@ fn build_api_client() -> Result<reqwest::Client, String> {
 /// Most tokens a cloud model may spend on one reply. The answers are short,
 /// but a reasoning model's thinking counts too, and running out mid-thought
 /// returns nothing while still costing the tokens.
-pub(crate) const CLOUD_REPLY_TOKENS: u32 = 8192;
+const CLOUD_REPLY_TOKENS: u32 = 8192;
+
+pub(crate) fn reply_tokens(provider: &str, model: &str) -> u32 {
+    crate::model_catalog::reply_tokens(provider, model, CLOUD_REPLY_TOKENS)
+}
 
 /// Handle API response: check status and extract body text.
 async fn handle_api_response(
@@ -707,7 +711,7 @@ async fn call_claude(
 
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": CLOUD_REPLY_TOKENS,
+        "max_tokens": reply_tokens("claude", model),
         "system": "You are a filament specification extraction assistant. Always respond with valid JSON only, no markdown formatting or code blocks.",
         "messages": [
             {"role": "user", "content": prompt}
@@ -775,7 +779,7 @@ async fn call_openai(
 
     let body = serde_json::json!({
         "model": model,
-        "max_completion_tokens": CLOUD_REPLY_TOKENS,
+        "max_completion_tokens": reply_tokens("openai", model),
         "messages": [
             {"role": "user", "content": prompt}
         ],
@@ -833,7 +837,7 @@ async fn call_kimi(api_key: &str, model: &str, prompt: &str) -> Result<String, S
 
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": CLOUD_REPLY_TOKENS,
+        "max_tokens": reply_tokens("kimi", model),
         "messages": [
             {"role": "user", "content": prompt}
         ],
@@ -891,7 +895,7 @@ async fn call_openrouter(
 
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": CLOUD_REPLY_TOKENS,
+        "max_tokens": reply_tokens("openrouter", model),
         "messages": [
             {"role": "system", "content": "You are a filament specification extraction assistant. Always respond with valid JSON only, no markdown formatting or code blocks."},
             {"role": "user", "content": prompt}

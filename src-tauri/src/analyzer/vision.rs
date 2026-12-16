@@ -11,7 +11,7 @@ use super::image_prep::{image_media_type, prepare_image};
 use super::prompts::{build_defect_analysis_prompt, defect_report_schema};
 use super::types::DefectReport;
 use crate::mapper::DetectedDefect;
-use crate::scraper::extraction::{claude_reply_text, parse_json_response, CLOUD_REPLY_TOKENS};
+use crate::scraper::extraction::{claude_reply_text, parse_json_response, reply_tokens};
 use crate::str_utils::truncate_with_ellipsis;
 
 /// Analyze an image for print defects using the specified AI provider.
@@ -190,7 +190,7 @@ async fn call_claude_vision(
 
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": CLOUD_REPLY_TOKENS,
+        "max_tokens": reply_tokens("claude", model),
         "messages": [{
             "role": "user",
             "content": [
@@ -253,7 +253,7 @@ async fn call_openai_vision(
 
     let body = serde_json::json!({
         "model": model,
-        "max_completion_tokens": CLOUD_REPLY_TOKENS,
+        "max_completion_tokens": reply_tokens("openai", model),
         "messages": [{
             "role": "user",
             "content": [
@@ -319,7 +319,7 @@ async fn call_kimi_vision(
     // If Kimi doesn't support vision, this will return an error
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": CLOUD_REPLY_TOKENS,
+        "max_tokens": reply_tokens("kimi", model),
         "messages": [{
             "role": "user",
             "content": [
@@ -378,7 +378,7 @@ async fn call_openrouter_vision(
 
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": CLOUD_REPLY_TOKENS,
+        "max_tokens": reply_tokens("openrouter", model),
         "messages": [{
             "role": "user",
             "content": [

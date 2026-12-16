@@ -149,7 +149,10 @@ pub fn ProfileManagementPage() -> impl IntoView {
                 return;
             }
             match answer {
-                Ok(detail) => set_selected_detail.set(Some(detail)),
+                Ok(detail) => {
+                    set_selected_detail.set(Some(detail));
+                    set_detail_error.set(None);
+                }
                 Err(e) => set_detail_error.set(Some(e)),
             }
         });

@@ -50,6 +50,18 @@ const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// so they are only moved aside here and deleted on a thread. A quit during
 /// that leaves the rest for the next launch.
 fn discard_leftovers(app_data: &std::path::Path) {
+    let trash = set_leftovers_aside(app_data);
+    if trash.exists() {
+        std::thread::spawn(move || {
+            if let Err(e) = std::fs::remove_dir_all(&trash) {
+                tracing::warn!("could not clear old agent files: {e}");
+            }
+        });
+    }
+}
+
+/// Moves the old files into the trash folder and returns it.
+fn set_leftovers_aside(app_data: &std::path::Path) -> PathBuf {
     let trash = app_data.join("agent-trash");
     for leftover in ["agent-snapshots", "agent-uploads"] {
         let from = app_data.join(leftover);
@@ -63,13 +75,7 @@ fn discard_leftovers(app_data: &std::path::Path) {
             let _ = std::fs::remove_dir_all(&from);
         }
     }
-    if trash.exists() {
-        std::thread::spawn(move || {
-            if let Err(e) = std::fs::remove_dir_all(&trash) {
-                tracing::warn!("could not clear old agent files: {e}");
-            }
-        });
-    }
+    trash
 }
 
 impl AgentService {
@@ -1319,6 +1325,23 @@ mod tests {
     }
 
     // --- Final review, item 7: nothing from earlier launches is kept.
+
+    #[test]
+    fn old_files_are_moved_aside_not_deleted_on_the_way_in() {
+        let data = tempfile::tempdir().unwrap();
+        for dir in ["agent-snapshots", "agent-uploads"] {
+            fs::create_dir_all(data.path().join(dir)).unwrap();
+            fs::write(data.path().join(dir).join("old"), dir).unwrap();
+        }
+        let trash = set_leftovers_aside(data.path());
+        let mut moved: Vec<String> = fs::read_dir(&trash)
+            .unwrap()
+            .map(|d| fs::read_to_string(d.unwrap().path().join("old")).unwrap())
+            .collect();
+        moved.sort();
+        assert_eq!(moved, ["agent-snapshots", "agent-uploads"]);
+        assert!(!data.path().join("agent-snapshots").exists());
+    }
 
     #[test]
     fn new_purges_snapshots_and_uploads_from_earlier_launches() {

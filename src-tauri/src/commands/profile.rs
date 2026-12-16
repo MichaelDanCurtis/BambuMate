@@ -710,16 +710,19 @@ pub fn delete_profile(path: String) -> Result<(), String> {
 ///
 /// Text splits on commas when that gives the same number of values as before,
 /// when every part is a number, or for the printer list; any other text is
-/// one value, so a comma inside a name survives. One number typed over a list
+/// one value, so a comma inside a name survives. One value typed over a list
 /// of several sets them all, which keeps one value per nozzle variant.
-pub(crate) fn keep_field_shape(
+///
+/// A number with a comma inside, such as "0,98", is refused: it could be a
+/// decimal comma or two values, and guessing wrong would ruin a print.
+fn keep_field_shape(
     key: &str,
     current: Option<&serde_json::Value>,
     new: serde_json::Value,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, String> {
     let (Some(serde_json::Value::Array(old)), serde_json::Value::String(text)) = (current, &new)
     else {
-        return new;
+        return Ok(new);
     };
     let parts: Vec<&str> = text
         .split(',')
@@ -729,17 +732,26 @@ pub(crate) fn keep_field_shape(
     let numeric = !parts.is_empty()
         && parts
             .iter()
-            .all(|p| p.trim_end_matches('%').parse::<f64>().is_ok());
+            .all(|p| *p == "nil" || p.trim_end_matches('%').parse::<f64>().is_ok());
+    let comma_in_number = text
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0].is_ascii_digit() && w[1] == b',' && w[2].is_ascii_digit());
+    if numeric && comma_in_number {
+        return Err(format!(
+            "\"{text}\" could be one value or several. Write decimals with a point (0.98) and put a space after a comma between values."
+        ));
+    }
     let values: Vec<&str> = if key == "compatible_printers" {
         parts
-    } else if numeric && parts.len() == 1 && old.len() > 1 {
+    } else if parts.len() == 1 && old.len() > 1 {
         vec![parts[0]; old.len()]
     } else if numeric || parts.len() == old.len() {
         parts
     } else {
         vec![text.trim()]
     };
-    serde_json::Value::from(values)
+    Ok(serde_json::Value::from(values))
 }
 
 /// Update a single field in a profile and write it back atomically.
@@ -762,7 +774,7 @@ pub fn update_profile_field(
         serde_json::from_str(&value).map_err(|e| format!("Invalid JSON value: {}", e))?;
 
     let current = profile.raw().get(&key);
-    let json_value = keep_field_shape(&key, current, json_value);
+    let json_value = keep_field_shape(&key, current, json_value)?;
     if current == Some(&json_value) {
         // Nothing changed: rewriting the file would mark the preset as edited
         // and have Bambu Studio sync it again.
@@ -1546,7 +1558,7 @@ mod tests {
         use super::keep_field_shape;
         use serde_json::json;
         let edit = |key: &str, old: serde_json::Value, text: &str| {
-            keep_field_shape(key, Some(&old), json!(text))
+            keep_field_shape(key, Some(&old), json!(text)).unwrap()
         };
 
         // The page shows ["220","225"] as "220, 225" and sends that back.
@@ -1560,6 +1572,15 @@ mod tests {
         assert_eq!(
             edit("nozzle_temperature", temps, "215"),
             json!(["215", "215"])
+        );
+        let inherited = json!(["nil", "0.8"]);
+        assert_eq!(
+            edit("filament_retraction_length", inherited.clone(), "nil, 0.8"),
+            inherited
+        );
+        assert_eq!(
+            edit("filament_retraction_length", inherited, "nil"),
+            json!(["nil", "nil"])
         );
         assert_eq!(edit("fan_max_speed", json!(["80"]), "90%"), json!(["90%"]));
         assert_eq!(
@@ -1579,17 +1600,30 @@ mod tests {
     }
 
     #[test]
+    fn a_comma_inside_a_number_is_refused() {
+        use super::keep_field_shape;
+        use serde_json::json;
+        for old in [json!(["0.95"]), json!(["0.95", "0.95"])] {
+            let refused = keep_field_shape("filament_flow_ratio", Some(&old), json!("0,98"));
+            assert!(refused.unwrap_err().contains("decimals with a point"));
+        }
+    }
+
+    #[test]
     fn plain_and_already_shaped_values_are_left_alone() {
         use super::keep_field_shape;
         use serde_json::json;
         assert_eq!(
             keep_field_shape("name", Some(&json!("Old")), json!("A, B")),
-            json!("A, B")
+            Ok(json!("A, B"))
         );
-        assert_eq!(keep_field_shape("new_key", None, json!("1")), json!("1"));
+        assert_eq!(
+            keep_field_shape("new_key", None, json!("1")),
+            Ok(json!("1"))
+        );
         assert_eq!(
             keep_field_shape("nozzle_temperature", Some(&json!(["1"])), json!(["2", "3"])),
-            json!(["2", "3"])
+            Ok(json!(["2", "3"]))
         );
     }
 

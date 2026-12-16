@@ -177,6 +177,7 @@ mod tests {
             input_cost: Some(input_cost),
             output_cost: Some(output_cost),
             context: Some(200_000),
+            output: None,
             is_preview: preview,
             quality_tier: tier,
         }

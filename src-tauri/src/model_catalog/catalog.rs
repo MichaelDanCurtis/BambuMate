@@ -37,6 +37,9 @@ pub struct CatalogEntry {
     pub input_cost: Option<f32>,
     pub output_cost: Option<f32>,
     pub context: Option<u32>,
+    /// Most tokens the model can write in one reply, when the catalog says.
+    #[serde(default)]
+    pub output: Option<u32>,
     pub is_preview: bool,
     pub quality_tier: u8,
 }
@@ -102,6 +105,16 @@ pub fn default_model(provider: &str) -> String {
         .filter(CatalogEntry::supports_vision)
         .collect();
     super::recommend::pick_recommended(&vision).unwrap_or_else(|| "default".to_string())
+}
+
+/// `most`, or the model's own reply limit when that is lower: a provider
+/// refuses a request that asks for more than the model can write. Only older
+/// models are that limited, so the catalog the app shipped with knows them.
+pub fn reply_tokens(provider: &str, model: &str, most: u32) -> u32 {
+    resolve_id(provider, model, &bundled_snapshot(provider))
+        .and_then(|entry| entry.output)
+        .filter(|limit| *limit > 0)
+        .map_or(most, |limit| limit.min(most))
 }
 
 pub async fn fetch_now(app: &AppHandle, provider: &str) -> Vec<CatalogEntry> {
@@ -367,6 +380,8 @@ struct ModelsDevCost {
 struct ModelsDevLimit {
     #[serde(default)]
     context: Option<u32>,
+    #[serde(default)]
+    output: Option<u32>,
 }
 
 pub fn parse_models_dev(raw: &str, provider_key: &str) -> Result<Vec<CatalogEntry>, String> {
@@ -397,6 +412,7 @@ pub fn parse_models_dev(raw: &str, provider_key: &str) -> Result<Vec<CatalogEntr
             input_cost: m.cost.as_ref().and_then(|c| c.input),
             output_cost: m.cost.as_ref().and_then(|c| c.output),
             context: m.limit.as_ref().and_then(|l| l.context),
+            output: m.limit.as_ref().and_then(|l| l.output),
             is_preview,
             quality_tier,
         });
@@ -434,6 +450,14 @@ struct OpenRouterModel {
     architecture: Option<OpenRouterArch>,
     #[serde(default)]
     pricing: Option<OpenRouterPricing>,
+    #[serde(default)]
+    top_provider: Option<OpenRouterTopProvider>,
+}
+
+#[derive(Deserialize)]
+struct OpenRouterTopProvider {
+    #[serde(default)]
+    max_completion_tokens: Option<u32>,
 }
 
 #[derive(Deserialize, Default)]
@@ -489,6 +513,7 @@ pub fn parse_openrouter(raw: &str) -> Result<Vec<CatalogEntry>, String> {
             input_cost,
             output_cost,
             context: m.context_length,
+            output: m.top_provider.and_then(|t| t.max_completion_tokens),
             is_preview,
             quality_tier,
         });
@@ -654,11 +679,23 @@ mod tests {
             input_cost: Some(1.0),
             output_cost: Some(4.0),
             context: Some(200_000),
+            output: None,
             is_preview: false,
             quality_tier: 4,
         }];
         let hit = resolve_id("kimi", "kimi-k2.6-2026-04-21", &catalog);
         assert!(hit.is_some());
+    }
+
+    #[test]
+    fn a_reply_limit_never_exceeds_what_the_model_can_write() {
+        assert_eq!(reply_tokens("openai", "gpt-4-turbo", 8192), 4096);
+        assert_eq!(reply_tokens("openrouter", "amazon/nova-pro-v1", 8192), 5120);
+        for provider in BUNDLED_PROVIDERS {
+            let model = default_model(provider);
+            assert_eq!(reply_tokens(provider, &model, 8192), 8192, "{model}");
+        }
+        assert_eq!(reply_tokens("openai", "not-a-model", 8192), 8192);
     }
 
     #[test]

@@ -289,17 +289,7 @@ pub async fn apply_recommendations(
 
         // Format value for Bambu Studio (string in array)
         let formatted = format_value_for_profile(rec.recommended_value, &rec.parameter);
-        // A list of several values, one per nozzle variant, keeps its length.
-        let value = match data.get(&rec.parameter) {
-            Some(current @ serde_json::Value::Array(old)) if !old.is_empty() => {
-                crate::commands::profile::keep_field_shape(
-                    &rec.parameter,
-                    Some(current),
-                    formatted.into(),
-                )
-            }
-            _ => serde_json::json!([formatted]),
-        };
+        let value = with_recommended(data.get(&rec.parameter), &formatted);
         data.insert(rec.parameter.clone(), value);
 
         changes.push(AppliedChange {
@@ -436,6 +426,26 @@ fn load_profile_context(profile_path: &str) -> Result<(HashMap<String, f32>, Str
     let material_type = detect_material_type(&profile);
 
     Ok((current_values, material_type))
+}
+
+/// `current` with the recommended value in it. A preset can hold one value
+/// per nozzle variant, and the analysis read the first: the others change
+/// with it only where they were the same. A different value, such as a
+/// high-flow nozzle's, was chosen for that variant and stays.
+fn with_recommended(current: Option<&serde_json::Value>, new: &str) -> serde_json::Value {
+    match current {
+        Some(serde_json::Value::Array(old)) if !old.is_empty() => old
+            .iter()
+            .map(|value| {
+                if *value == old[0] {
+                    new.into()
+                } else {
+                    value.clone()
+                }
+            })
+            .collect(),
+        _ => serde_json::json!([new]),
+    }
 }
 
 /// Extract relevant parameter values from a profile.
@@ -622,6 +632,20 @@ mod tests {
             assert_eq!(format_value_for_profile(value, "filament_flow_ratio"), text);
         }
         assert_eq!(format_value_for_profile(0.04, "pressure_advance"), "0.04");
+    }
+
+    #[test]
+    fn a_recommendation_keeps_one_value_per_nozzle_variant() {
+        use serde_json::json;
+        let apply = |old: serde_json::Value| with_recommended(Some(&old), "215");
+        assert_eq!(apply(json!(["220"])), json!(["215"]));
+        assert_eq!(apply(json!(["220", "220"])), json!(["215", "215"]));
+        assert_eq!(
+            apply(json!(["220", "240", "nil"])),
+            json!(["215", "240", "nil"])
+        );
+        assert_eq!(apply(json!("220")), json!(["215"]));
+        assert_eq!(with_recommended(None, "215"), json!(["215"]));
     }
 
     #[test]
