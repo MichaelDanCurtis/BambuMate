@@ -184,6 +184,11 @@ impl ToolHost for TauriToolHost {
         Ok(summary)
     }
 
+    fn staged_filename(&self, staged_id: &str) -> Option<String> {
+        let staged = self.staged.lock().unwrap();
+        staged.get(staged_id).map(|s| s.filename.clone())
+    }
+
     async fn install_staged(&self, staged_id: &str, force: bool) -> Result<Value, String> {
         to_json(
             take_staged_on_success(&self.staged, staged_id, |staged: GenerateResult| {
