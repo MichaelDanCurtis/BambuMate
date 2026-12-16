@@ -66,6 +66,7 @@ pub fn SpecsEditor(
     let returning = reset_to.is_some();
     // Which plates the source left out, so that the form fills them.
     let source = plates(reset_to.as_ref().unwrap_or(&specs));
+    let source_first = first_layers(reset_to.as_ref().unwrap_or(&specs));
     let filled_plates = move |s: &FilamentSpecs| {
         let range = plates_from_bed_range(s.bed_temp_min, s.bed_temp_max);
         let shown = plates(s);
@@ -416,8 +417,6 @@ pub fn SpecsEditor(
         let parse_percent = |s: &str| read_spec::<u8>(s, Some(100), &problem);
         let parse_f32 = |s: &str| read_spec::<f32>(s, None, &problem);
 
-        let was = &given;
-
         edited.nozzle_temp_min = parse_u16(&nozzle_temp_min.get());
         edited.nozzle_temp_max = parse_u16(&nozzle_temp_max.get());
         edited.bed_temp_min = parse_u16(&bed_temp_min.get());
@@ -429,26 +428,16 @@ pub fn SpecsEditor(
         edited.cool_plate_temp = parse_u16(&cool_plate_temp.get());
         edited.eng_plate_temp = parse_u16(&eng_plate_temp.get());
         edited.textured_plate_temp = parse_u16(&textured_plate_temp.get());
-        edited.hot_plate_temp_initial_layer = first_layer(
-            edited.hot_plate_temp,
-            was.hot_plate_temp,
-            was.hot_plate_temp_initial_layer,
-        );
-        edited.cool_plate_temp_initial_layer = first_layer(
-            edited.cool_plate_temp,
-            was.cool_plate_temp,
-            was.cool_plate_temp_initial_layer,
-        );
-        edited.eng_plate_temp_initial_layer = first_layer(
-            edited.eng_plate_temp,
-            was.eng_plate_temp,
-            was.eng_plate_temp_initial_layer,
-        );
-        edited.textured_plate_temp_initial_layer = first_layer(
-            edited.textured_plate_temp,
-            was.textured_plate_temp,
-            was.textured_plate_temp_initial_layer,
-        );
+        let followed = filled.get_value();
+        let (now, was, was_first) = (plates(&edited), plates(&given), first_layers(&given));
+        let [hot, eng, cool, textured] = std::array::from_fn(|i| {
+            let own = source_first[i].filter(|_| followed[i].is_some());
+            first_layer(now[i], was[i], was_first[i], own)
+        });
+        edited.hot_plate_temp_initial_layer = hot;
+        edited.eng_plate_temp_initial_layer = eng;
+        edited.cool_plate_temp_initial_layer = cool;
+        edited.textured_plate_temp_initial_layer = textured;
         edited.max_volumetric_speed = parse_f32(&max_volumetric_speed.get());
         edited.filament_flow_ratio = parse_f32(&filament_flow_ratio.get());
         edited.pressure_advance = parse_f32(&pressure_advance.get());
@@ -740,6 +729,16 @@ fn plates(s: &FilamentSpecs) -> Plates {
     ]
 }
 
+/// The first layer on the same plates.
+fn first_layers(s: &FilamentSpecs) -> Plates {
+    [
+        s.hot_plate_temp_initial_layer,
+        s.eng_plate_temp_initial_layer,
+        s.cool_plate_temp_initial_layer,
+        s.textured_plate_temp_initial_layer,
+    ]
+}
+
 /// What `fill_derived_defaults` puts on the plates. Never 0, which would mean
 /// that the filament can't go on the plate.
 fn plates_from_bed_range(min: Option<u16>, max: Option<u16>) -> Plates {
@@ -759,12 +758,18 @@ fn move_filled(filled: &mut Plates, shown: Plates, range: Plates) -> Plates {
 
 /// The first layer's temperature for a plate. The form has one field per
 /// plate: the first layer keeps the temperature it had until that field
-/// changes, and then follows it.
-fn first_layer(now: Option<u16>, was: Option<u16>, was_first: Option<u16>) -> Option<u16> {
+/// changes, and then follows it. `own` is the source's own one, for a plate
+/// that still shows what the form filled in: that stays too.
+fn first_layer(
+    now: Option<u16>,
+    was: Option<u16>,
+    was_first: Option<u16>,
+    own: Option<u16>,
+) -> Option<u16> {
     if now == was {
         was_first
     } else {
-        now
+        own.or(now)
     }
 }
 

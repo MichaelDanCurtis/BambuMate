@@ -885,7 +885,9 @@ async function driveApp(browserType, engine, baseUrl) {
         hot_plate_temp: null, hot_plate_temp_initial_layer: null,
         eng_plate_temp: 0, eng_plate_temp_initial_layer: 0,
         cool_plate_temp: 35, cool_plate_temp_initial_layer: 40,
+        textured_plate_temp: null, textured_plate_temp_initial_layer: 65,
       });
+      await field("Bed Min").fill("50");
       await field("Bed Max").fill("80");
       await field("Cost").fill("31.5");
       const hot = () => field("Hot Plate").inputValue();
@@ -895,8 +897,8 @@ async function driveApp(browserType, engine, baseUrl) {
       const sent = await sentSpecs();
       const plates = [sent.hot_plate_temp, sent.hot_plate_temp_initial_layer, sent.eng_plate_temp];
       if (String(plates) !== "80,80,0") throw new Error(`the plates went out as ${plates}`);
-      const first = sent.cool_plate_temp_initial_layer;
-      if (first !== 40) throw new Error(`the source's first layer became ${first}`);
+      const first = [sent.cool_plate_temp_initial_layer, sent.textured_plate_temp_initial_layer];
+      if (String(first) !== "40,65") throw new Error(`the source's first layers became ${first}`);
 
       // Back and Reset: the plates follow again, unless the user sets one.
       await doneStep("Tune").click();
