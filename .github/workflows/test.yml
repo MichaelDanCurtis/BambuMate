@@ -24,8 +24,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # `macos-14` was retired in November 2026; jobs that still name it are
+          # cancelled before they start.
           - name: macOS (Apple Silicon)
-            os: macos-14
+            os: macos-15
           # Intel coverage matters here: the older WebKit/Safari versions this
           # app must tolerate are most likely to show up on Intel Macs.
           # `macos-13` was retired in December 2025; `macos-15-intel` is the
@@ -69,7 +71,7 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --features claude-subscription
 
       - name: Release builds never enable claude-subscription
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-15'
         shell: bash
         run: ./scripts/check-release-features.sh
 
@@ -118,7 +120,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15-intel]
+        os: [macos-15, macos-15-intel]
 
     steps:
       - uses: actions/checkout@v4
@@ -198,8 +200,8 @@ jobs:
   # the UI down with no other signal. Nothing else in this matrix can see either
   # class of bug, because the Rust suite never renders anything.
   webkit-ui:
-    name: WebKit rendering (macos-14)
-    runs-on: macos-14
+    name: WebKit rendering (macos-15)
+    runs-on: macos-15
     timeout-minutes: 45
 
     steps:
@@ -275,7 +277,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, windows-latest]
+        os: [macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
