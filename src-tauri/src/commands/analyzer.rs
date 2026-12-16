@@ -282,10 +282,13 @@ pub async fn apply_recommendations(
     // 4. Load current profile
     let path = profile_path.to_path_buf();
     let (mut modified, read) = tokio::task::spawn_blocking(move || {
-        let profile = crate::profile::reader::read_profile(&path)
-            .map_err(|e| format!("Failed to read profile: {}", e))?;
-        let read = as_read(&profile);
-        Ok::<_, String>((profile, read))
+        let load = || {
+            crate::profile::reader::read_profile(&path)
+                .map_err(|e| format!("Failed to read profile: {}", e))
+        };
+        // Reading the parents takes a while, so the preset itself is read last.
+        let read = as_read(&load()?);
+        Ok::<_, String>((load()?, read))
     })
     .await
     .map_err(|e| format!("preset join error: {}", e))??;
@@ -430,7 +433,7 @@ fn own_fields(profile: &FilamentProfile) -> FilamentProfile {
 /// The preset as Bambu Studio reads it: what its file leaves out, or sets to
 /// "nil", comes from its parent. When the parents can't be read, the file
 /// alone, so a value it lacks is unknown.
-fn as_read(profile: &FilamentProfile) -> FilamentProfile {
+pub(crate) fn as_read(profile: &FilamentProfile) -> FilamentProfile {
     if profile
         .inherits()
         .is_none_or(|parent| parent.trim().is_empty())
@@ -494,11 +497,9 @@ fn apply_selected(
     }
     let mut changes: Vec<AppliedChange> = Vec::new();
     for rec in chosen {
-        let value = with_first_value(
-            profile.raw().get(&rec.parameter),
-            read.raw().get(&rec.parameter),
-            &format_value_for_profile(rec.recommended_value, &rec.parameter),
-        );
+        let new = format_value_for_profile(rec.recommended_value, &rec.parameter);
+        let value = with_first_value(profile, read, &rec.parameter, &new)
+            .unwrap_or_else(|| serde_json::json!([new]));
         profile.raw_mut().insert(rec.parameter.clone(), value);
         changes.push(AppliedChange {
             parameter: rec.parameter.clone(),

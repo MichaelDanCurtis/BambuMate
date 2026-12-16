@@ -2,7 +2,9 @@ use anyhow::{anyhow, Result};
 use std::path::Path;
 use tracing::debug;
 
-use super::inheritance::resolve_inheritance;
+use super::inheritance::{
+    merges_by_variant, resolve_inheritance, text_array, FILAMENT_VARIANT_NAMES,
+};
 use super::nozzle::{apply_nozzle_limits, parse_nozzle_diameter};
 use super::paths::BambuPaths;
 use super::reader::read_profile;
@@ -117,9 +119,10 @@ pub fn find_existing_filament_id(
     None
 }
 
-/// `value` as a preset holds it: up to three decimals, no trailing zeros.
+/// `value` as a preset holds it: up to four decimals, as in Bambu Studio's
+/// own flow ratio of 0.9555, and no trailing zeros.
 pub(crate) fn decimal(value: f32) -> String {
-    let text = format!("{value:.3}");
+    let text = format!("{value:.4}");
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
@@ -129,32 +132,55 @@ pub(crate) fn decimal(value: f32) -> String {
 /// different one, such as a high-flow nozzle's, was chosen for that variant
 /// and stays.
 ///
-/// `own` is the field in the preset's file; `read` is what Bambu Studio reads
-/// for it, which comes from the parent where the file says nothing or "nil".
+/// `own` is the preset's file; `read` is the preset as Bambu Studio reads it,
+/// where a value the file leaves out or sets to "nil" is the parent's. The
+/// two may list the variants in another order, so they are matched by name.
+///
+/// `None` when neither holds a list for `key`.
 pub(crate) fn with_first_value(
-    own: Option<&serde_json::Value>,
-    read: Option<&serde_json::Value>,
+    own: &FilamentProfile,
+    read: &FilamentProfile,
+    key: &str,
     new: &str,
-) -> serde_json::Value {
-    fn list(value: Option<&serde_json::Value>) -> Option<&Vec<serde_json::Value>> {
-        value
-            .and_then(|v| v.as_array())
-            .filter(|items| !items.is_empty())
-    }
-    let Some(read) = list(read).or(list(own)) else {
-        return serde_json::json!([new]);
+) -> Option<serde_json::Value> {
+    let list = |profile: &FilamentProfile, key: &str| {
+        text_array(profile.raw().get(key)).filter(|items| !items.is_empty())
     };
-    let own = list(own).filter(|own| own.len() == read.len());
-    read.iter()
-        .enumerate()
-        .map(|(i, value)| {
-            if *value == read[0] {
-                new.into()
-            } else {
-                own.map_or(value, |own| &own[i]).clone()
-            }
-        })
-        .collect()
+    let own_values = list(own, key);
+    let shown = list(read, key).or_else(|| own_values.clone())?;
+
+    // For each value in the file, which of `shown` is the same variant's.
+    let shown_names = list(read, FILAMENT_VARIANT_NAMES).unwrap_or_default();
+    let own_names = list(own, FILAMENT_VARIANT_NAMES).unwrap_or_else(|| shown_names.clone());
+    let by_name: Vec<Option<usize>> = own_names
+        .iter()
+        .map(|name| shown_names.iter().position(|shown| shown == name))
+        .collect();
+    let named =
+        merges_by_variant(key) && shown_names.len() == shown.len() && by_name.contains(&Some(0));
+    let slots = if named {
+        by_name
+    } else {
+        (0..shown.len()).map(Some).collect()
+    };
+    // Bambu Studio fills a short list up with its first value.
+    let own_values = own_values.filter(|own| named || own.len() == shown.len());
+    let own_value = |i: usize| own_values.as_ref().map(|own| own.get(i).unwrap_or(&own[0]));
+
+    let values = slots.iter().enumerate().map(|(i, slot)| {
+        let value = slot.map(|slot| &shown[slot]);
+        // "nil" leaves a value to a parent that couldn't be read, so it says
+        // nothing about being the same. For a list that is never merged, such
+        // as the retraction, it is the printer's own value.
+        let unknown = shown[0] == "nil" && merges_by_variant(key);
+        let same = value == Some(&shown[0]) && !unknown;
+        if *slot == Some(0) || same {
+            new
+        } else {
+            own_value(i).or(value).map_or("nil", String::as_str)
+        }
+    });
+    Some(values.collect())
 }
 
 /// Writes the specs the user changed in an existing preset, and nothing
@@ -165,15 +191,24 @@ pub(crate) fn with_first_value(
 /// lose the rest.
 ///
 /// A field that was emptied is left as it is. A new flow is kept within what
-/// a nozzle of `nozzle_diameter` can melt. Returns whether anything changed.
+/// a nozzle of `nozzle_diameter` can melt. `read` is the preset as Bambu
+/// Studio reads it; see [`with_first_value`]. Returns whether anything changed,
+/// or why the edit can't be saved; `profile` is then no longer of use.
 pub fn apply_spec_edits(
     profile: &mut FilamentProfile,
+    read: &FilamentProfile,
     opened: &FilamentSpecs,
     edited: &FilamentSpecs,
     nozzle_diameter: Option<f32>,
-) -> bool {
+) -> Result<bool, String> {
     let mut changed = false;
     let mut rename = edited.serial != opened.serial;
+    // Read while the name still goes with the brand and material.
+    let serial = if rename {
+        edited.serial.clone()
+    } else {
+        extract_specs_from_profile(profile).serial
+    };
     for (key, new) in edited_fields(opened, edited) {
         rename |= matches!(key, "filament_vendor" | "filament_type");
         let mut field = FilamentProfile::from_map(serde_json::Map::new());
@@ -197,12 +232,11 @@ pub fn apply_spec_edits(
                 );
             }
         }
-        let current = profile.raw().get(key);
-        let value = match (current, field.get_first_array_value(key)) {
-            (Some(serde_json::Value::Array(_)), Some(new)) => with_first_value(current, None, new),
-            _ => field.raw()[key].clone(),
-        };
-        if current != Some(&value) {
+        let value = field
+            .get_first_array_value(key)
+            .and_then(|new| with_first_value(profile, read, key, new))
+            .unwrap_or_else(|| field.raw()[key].clone());
+        if profile.raw().get(key) != Some(&value) {
             profile.raw_mut().insert(key.to_string(), value);
             changed = true;
         }
@@ -213,24 +247,26 @@ pub fn apply_spec_edits(
     // since the form was opened. A preset that leaves its brand or material
     // to its parent has no such name.
     let now = extract_specs_from_profile(profile);
-    if rename && !now.brand.trim().is_empty() && !now.material.trim().is_empty() {
+    if now.brand.trim().is_empty() || now.material.trim().is_empty() {
+        if edited.serial.trim() != opened.serial.trim() {
+            return Err(
+                "This preset takes its brand or material from its parent, so a new serial can't \
+                 rename it. Fill in Brand and Material as well."
+                    .to_string(),
+            );
+        }
+    } else if rename {
         let name = profile.name().unwrap_or("");
         let suffix = name.find(" @").map_or("", |i| &name[i..]);
-        let serial = if edited.serial != opened.serial {
-            edited.serial.trim()
-        } else {
-            now.serial.trim()
-        };
-        let serial = if serial.is_empty() {
-            String::new()
-        } else {
-            format!(" {serial}")
+        let serial = match serial.trim() {
+            "" => String::new(),
+            serial => format!(" {serial}"),
         };
         let name = format!("{} {}{serial}{suffix}", now.brand, now.material);
         profile.set_string("name", name);
         changed = true;
     }
-    changed
+    Ok(changed)
 }
 
 /// The preset fields whose spec differs between `opened` and `edited`, with
@@ -446,6 +482,9 @@ pub fn apply_specs_to_profile(profile: &mut FilamentProfile, specs: &FilamentSpe
     if let Some(density) = specs.density_g_cm3 {
         set_dual(profile, "filament_density", decimal(density));
     }
+    if let Some(diameter) = specs.diameter_mm {
+        profile.set_string_array("filament_diameter", vec![decimal(diameter)]);
+    }
     if let Some(vitrification) = specs.temperature_vitrification {
         set_dual(
             profile,
@@ -462,6 +501,17 @@ pub fn apply_specs_to_profile(profile: &mut FilamentProfile, specs: &FilamentSpe
     // `set_string_array` rather than `set_dual` to avoid `["X", "X"]` output.
     profile.set_string_array("filament_type", vec![specs.material.clone()]);
     profile.set_string_array("filament_vendor", vec![specs.brand.clone()]);
+}
+
+/// What follows the brand and material in a name that is built from them, as
+/// BambuMate builds it; `None` for any other name.
+fn serial_after(name: &str, brand: &str, material: &str) -> Option<String> {
+    if brand.is_empty() || material.is_empty() {
+        return None;
+    }
+    let name = name.split(" @").next()?;
+    let rest = name.strip_prefix(&format!("{brand} {material}"))?;
+    (rest.is_empty() || rest.starts_with(' ')).then(|| rest.trim().to_string())
 }
 
 /// Extract FilamentSpecs from an existing Bambu Studio profile.
@@ -500,14 +550,13 @@ pub fn extract_specs_from_profile(profile: &FilamentProfile) -> FilamentSpecs {
             .unwrap_or_default()
     };
 
+    let (brand, material) = (get_str("filament_vendor"), get_str("filament_type"));
+    let name = profile.name().unwrap_or("");
     FilamentSpecs {
-        serial: {
-            // Derive serial from full profile name by stripping brand+material
-            let full_name = profile.name().unwrap_or("").to_string();
-            crate::scraper::html_extractor::infer_serial(&full_name)
-        },
-        brand: get_str("filament_vendor"),
-        material: get_str("filament_type"),
+        serial: serial_after(name, &brand, &material)
+            .unwrap_or_else(|| crate::scraper::html_extractor::infer_serial(name)),
+        brand,
+        material,
 
         nozzle_temp_min: get_u16("nozzle_temperature_range_low"),
         nozzle_temp_max: get_u16("nozzle_temperature_range_high").map(|v| v.saturating_sub(20)),
@@ -736,6 +785,21 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn preset(value: serde_json::Value) -> FilamentProfile {
+        FilamentProfile::from_map(value.as_object().unwrap().clone())
+    }
+
+    /// `apply_spec_edits` for a preset without a parent.
+    fn edit(
+        profile: &mut FilamentProfile,
+        opened: &FilamentSpecs,
+        edited: &FilamentSpecs,
+        nozzle: Option<f32>,
+    ) -> Result<bool, String> {
+        let read = FilamentProfile::from_map(profile.raw().clone());
+        apply_spec_edits(profile, &read, opened, edited, nozzle)
+    }
+
     #[test]
     fn a_slash_in_a_name_stays_out_of_the_file_name() {
         let name = super::preset_name("Acme", "PLA/PHA", "Red", "Bambu Lab H2D 0.4 nozzle");
@@ -773,14 +837,14 @@ mod tests {
         let shown = extract_specs_from_profile(&preset());
 
         let mut same = preset();
-        assert!(!apply_spec_edits(&mut same, &shown, &shown, Some(0.4)));
+        assert!(!edit(&mut same, &shown, &shown, Some(0.4)).unwrap());
         assert_eq!(same.raw(), preset().raw());
 
         let mut edited = preset();
         let mut specs = shown.clone();
         specs.filament_cost = Some(24.5);
         specs.nozzle_temperature = Some(250);
-        assert!(apply_spec_edits(&mut edited, &shown, &specs, Some(0.4)));
+        assert!(edit(&mut edited, &shown, &specs, Some(0.4)).unwrap());
         let mut expected = before.clone();
         expected["filament_cost"] = json!(["24.5"]);
         expected["nozzle_temperature"] = json!(["250", "255"]);
@@ -793,7 +857,7 @@ mod tests {
         specs.hot_plate_temp = None;
         specs.hot_plate_temp_initial_layer = None;
         specs.material = String::new();
-        assert!(!apply_spec_edits(&mut cleared, &shown, &specs, Some(0.4)));
+        assert!(!edit(&mut cleared, &shown, &specs, Some(0.4)).unwrap());
         assert_eq!(cleared.raw(), preset().raw());
 
         // What was changed while the form was open stays.
@@ -803,7 +867,7 @@ mod tests {
             .insert("nozzle_temperature".into(), json!(["231", "231"]));
         specs = shown.clone();
         specs.filament_cost = Some(24.5);
-        assert!(apply_spec_edits(&mut meanwhile, &shown, &specs, Some(0.4)));
+        assert!(edit(&mut meanwhile, &shown, &specs, Some(0.4)).unwrap());
         assert_eq!(meanwhile.raw()["nozzle_temperature"], json!(["231", "231"]));
         assert_eq!(meanwhile.raw()["filament_cost"], json!(["24.5"]));
 
@@ -813,7 +877,7 @@ mod tests {
         specs = shown.clone();
         specs.max_volumetric_speed = Some(500.0);
         specs.brand = "Other".into();
-        assert!(apply_spec_edits(&mut fast, &shown, &specs, Some(0.4)));
+        assert!(edit(&mut fast, &shown, &specs, Some(0.4)).unwrap());
         let cap = crate::profile::nozzle::max_volumetric_speed_cap(0.4);
         assert_eq!(
             fast.raw()["filament_max_volumetric_speed"],
@@ -821,6 +885,110 @@ mod tests {
         );
         assert!(fast.name().unwrap().starts_with("Other PETG"));
         assert!(fast.name().unwrap().ends_with(" @Bambu Lab H2D 0.4 nozzle"));
+    }
+
+    /// The preset lists its variants in another order than its parent, and
+    /// leaves one value to it.
+    #[test]
+    fn an_edit_goes_to_the_variant_it_was_shown_for() {
+        let read = preset(json!({
+            "filament_extruder_variant": ["Standard", "High Flow"],
+            "nozzle_temperature": ["220", "230"],
+            "filament_flow_ratio": ["0.98", "0.95"],
+            "filament_cost": ["20"],
+        }));
+        let own = preset(json!({
+            "filament_extruder_variant": ["High Flow", "Standard"],
+            "nozzle_temperature": ["230", "220"],
+            "filament_flow_ratio": ["nil", "nil"],
+        }));
+        let edited = |key: &str, new: &str| with_first_value(&own, &read, key, new);
+        assert_eq!(
+            edited("nozzle_temperature", "225"),
+            Some(json!(["230", "225"]))
+        );
+        // The other variant keeps taking its parent's value.
+        assert_eq!(
+            edited("filament_flow_ratio", "0.97"),
+            Some(json!(["nil", "0.97"]))
+        );
+        assert_eq!(edited("filament_cost", "25"), Some(json!(["25"])));
+        assert_eq!(edited("filament_density", "1.2"), None);
+
+        // The same value for both is still changed for both.
+        let same = preset(json!({
+            "filament_extruder_variant": ["Standard", "High Flow"],
+            "nozzle_temperature": ["220", "220"],
+        }));
+        assert_eq!(
+            with_first_value(&same, &same, "nozzle_temperature", "225"),
+            Some(json!(["225", "225"]))
+        );
+        // Its parent can't be read: two "nil" say nothing about being equal.
+        assert_eq!(
+            with_first_value(&own, &own, "filament_flow_ratio", "0.97"),
+            Some(json!(["0.97", "nil"]))
+        );
+        let retraction = preset(json!({"filament_retraction_length": ["nil", "nil"]}));
+        assert_eq!(
+            with_first_value(
+                &retraction,
+                &retraction,
+                "filament_retraction_length",
+                "0.8"
+            ),
+            Some(json!(["0.8", "0.8"]))
+        );
+    }
+
+    /// Each nozzle's value comes from the parent; the form shows a blank.
+    #[test]
+    fn a_typed_value_leaves_the_other_nozzles_inherited_one() {
+        let read = preset(json!({"filament_max_volumetric_speed": ["8", "20"]}));
+        for (own, saved) in [
+            (
+                json!({"filament_max_volumetric_speed": ["nil", "nil"]}),
+                json!(["10", "nil"]),
+            ),
+            (json!({}), json!(["10", "20"])),
+        ] {
+            let mut profile = preset(own);
+            let opened = extract_specs_from_profile(&profile);
+            let mut specs = opened.clone();
+            specs.max_volumetric_speed = Some(10.0);
+            assert!(apply_spec_edits(&mut profile, &read, &opened, &specs, None).unwrap());
+            assert_eq!(profile.raw()["filament_max_volumetric_speed"], saved);
+        }
+    }
+
+    #[test]
+    fn a_fourth_decimal_is_kept() {
+        assert_eq!(decimal(0.9555), "0.9555");
+        assert_eq!(decimal(0.98 - 0.02), "0.96");
+        assert_eq!(decimal(129.99), "129.99");
+        let opened = extract_specs_from_profile(&preset(json!({"pressure_advance": ["0.0204"]})));
+        let mut specs = opened.clone();
+        specs.pressure_advance = Some(0.0201);
+        assert_eq!(
+            edited_fields(&opened, &specs),
+            [("pressure_advance", "0.0201".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_new_preset_takes_the_diameter_when_it_is_known() {
+        let base = json!({"filament_diameter": ["2.85"]});
+        let specs = |diameter: Option<f32>| {
+            let empty = preset(json!({}));
+            let mut specs = extract_specs_from_profile(&empty);
+            specs.diameter_mm = diameter;
+            specs
+        };
+        let mut profile = preset(base.clone());
+        apply_specs_to_profile(&mut profile, &specs(None));
+        assert_eq!(profile.raw()["filament_diameter"], json!(["2.85"]));
+        apply_specs_to_profile(&mut profile, &specs(Some(1.75)));
+        assert_eq!(profile.raw()["filament_diameter"], json!(["1.75"]));
     }
 
     /// Every field of the specs form reaches the preset and is read back.
@@ -850,7 +1018,7 @@ mod tests {
         let empty = FilamentProfile::from_map(serde_json::Map::new());
         let opened = extract_specs_from_profile(&empty);
         let mut profile = empty;
-        assert!(apply_spec_edits(&mut profile, &opened, &specs, None));
+        assert!(edit(&mut profile, &opened, &specs, None).unwrap());
         let read = |specs: &FilamentSpecs| serde_json::to_value(specs).unwrap();
         let (mut back, mut sent) = (read(&extract_specs_from_profile(&profile)), read(&specs));
         for specs in [&mut back, &mut sent] {
@@ -872,7 +1040,7 @@ mod tests {
         let mut specs = opened.clone();
         specs.brand = "Other".into();
         let mut profile = preset("Acme PLA Matte @X", "PETG");
-        assert!(apply_spec_edits(&mut profile, &opened, &specs, None));
+        assert!(edit(&mut profile, &opened, &specs, None).unwrap());
         assert_eq!(profile.name(), Some("Other PETG Matte @X"));
 
         // A new serial counts, also with the material emptied.
@@ -880,8 +1048,60 @@ mod tests {
         specs.serial = "Silk".into();
         specs.material = String::new();
         let mut profile = preset("Acme PLA Basic @X", "PLA");
-        assert!(apply_spec_edits(&mut profile, &opened, &specs, None));
+        assert!(edit(&mut profile, &opened, &specs, None).unwrap());
         assert_eq!(profile.name(), Some("Acme PLA Silk @X"));
+    }
+
+    #[test]
+    fn a_rename_never_repeats_the_material() {
+        for (vendor, material, name, renamed) in [
+            (
+                "Acme",
+                "PPS-CF",
+                "Acme PPS-CF Pro @X",
+                "Other PPS-CF Pro @X",
+            ),
+            (
+                "Bambu Lab",
+                "PET-CF",
+                "Bambu Lab PET-CF Basic @X",
+                "Other PET-CF Basic @X",
+            ),
+            ("Acme", "PETG-GF", "Acme PETG-GF @X", "Other PETG-GF @X"),
+            ("Acme", "PLA", "Acme PLA @X", "Other PLA @X"),
+            // Not built from its material, "PLA".
+            ("Acme", "PLA", "Acme PLA+ Matte @X", "Other PLA Matte @X"),
+        ] {
+            let mut profile = preset(json!({
+                "name": name, "filament_vendor": [vendor], "filament_type": [material],
+            }));
+            let opened = extract_specs_from_profile(&profile);
+            let mut specs = opened.clone();
+            specs.brand = "Other".into();
+            assert!(edit(&mut profile, &opened, &specs, None).unwrap());
+            assert_eq!(profile.name(), Some(renamed));
+        }
+    }
+
+    #[test]
+    fn a_serial_that_cant_be_saved_is_refused() {
+        let own = json!({"name": "Bambu PLA Basic @X - mine", "inherits": "Bambu PLA Basic @X"});
+        let opened = extract_specs_from_profile(&preset(own.clone()));
+        let mut specs = opened.clone();
+        specs.serial = "Matte".into();
+        assert!(edit(&mut preset(own.clone()), &opened, &specs, None).is_err());
+        specs.brand = "Bambu".into();
+        assert!(edit(&mut preset(own.clone()), &opened, &specs, None).is_err());
+
+        specs.material = "PLA".into();
+        let mut profile = preset(own.clone());
+        assert!(edit(&mut profile, &opened, &specs, None).unwrap());
+        assert_eq!(profile.name(), Some("Bambu PLA Matte @X - mine"));
+
+        // Other edits of such a preset are saved.
+        let mut specs = opened.clone();
+        specs.filament_cost = Some(24.5);
+        assert!(edit(&mut preset(own), &opened, &specs, None).unwrap());
     }
 
     #[test]

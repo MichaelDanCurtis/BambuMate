@@ -24,7 +24,8 @@ use super::paths::ensure_within;
 use super::reader::{read_profile, read_profile_metadata};
 use super::types::{FilamentProfile, ProfileMetadata};
 use super::writer::{
-    write_profile_atomic, write_profile_metadata_atomic, write_profile_with_metadata,
+    backup_profile, write_profile_atomic, write_profile_metadata_atomic,
+    write_profile_with_metadata,
 };
 
 /// Prefix of the ids that older `duplicate_profile` builds wrote into
@@ -280,6 +281,11 @@ pub fn write_profile_new(
     json_path: &Path,
     fallback_user_id: &str,
 ) -> Result<NewPresetWrite> {
+    // The file may hold another preset ("Red/Blue" and "Red_Blue" share one),
+    // or this one with changes of the user's own.
+    if json_path.exists() {
+        backup_profile(json_path)?;
+    }
     match read_profile_metadata(json_path) {
         Ok(Some(mut existing)) => {
             if !existing.setting_id.is_empty() && !is_made_up_setting_id(&existing.setting_id) {
@@ -821,6 +827,27 @@ mod tests {
             meta.user_id, "1881310893",
             "the folder's id wins over the fallback"
         );
+    }
+
+    #[test]
+    fn write_profile_new_backs_up_what_it_replaces() {
+        let tmp = TempDir::new().unwrap();
+        let json = user_preset_dir(&tmp).join("Acme PLA Red_Blue @X.json");
+        let backups = json.with_file_name(".backups");
+        let preset = |name: &str, temperature: &str| {
+            let mut profile = profile();
+            profile.set_string("name", name.to_string());
+            profile.set_string_array("nozzle_temperature", vec![temperature.to_string()]);
+            profile
+        };
+        let first = preset("Acme PLA Red_Blue @X", "231");
+        write_profile_new(&first, &json, "").unwrap();
+        assert!(!backups.exists(), "nothing was replaced");
+
+        write_profile_new(&preset("Acme PLA Red/Blue @X", "220"), &json, "").unwrap();
+        let saved: Vec<_> = std::fs::read_dir(&backups).unwrap().flatten().collect();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(read_profile(&saved[0].path()).unwrap().raw(), first.raw());
     }
 
     #[test]

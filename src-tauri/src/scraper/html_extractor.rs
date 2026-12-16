@@ -456,11 +456,6 @@ fn try_regex(text: &str, specs: &mut FilamentSpecs, confidence: &mut f32) {
         }
     }
 
-    // If we haven't found a diameter, default to 1.75
-    if specs.diameter_mm.is_none() {
-        specs.diameter_mm = Some(1.75);
-    }
-
     // Boost confidence slightly if both nozzle and bed found
     if specs.nozzle_temp_min.is_some() && specs.bed_temp_min.is_some() {
         *confidence += 0.05;

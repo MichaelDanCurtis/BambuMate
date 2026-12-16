@@ -104,7 +104,7 @@ pub(crate) const FILAMENT_OVERRIDE_KEYS: &[&str] = &[
 ];
 
 /// The key naming a filament preset's nozzle variants.
-const FILAMENT_VARIANT_NAMES: &str = "filament_extruder_variant";
+pub(crate) const FILAMENT_VARIANT_NAMES: &str = "filament_extruder_variant";
 
 /// Maximum inheritance depth to prevent infinite loops.
 pub(crate) const MAX_INHERITANCE_DEPTH: usize = 10;
@@ -413,9 +413,7 @@ fn merge_user_level(
             }
             continue;
         }
-        let per_variant =
-            FILAMENT_VARIANT_KEYS.contains(&k) && !FILAMENT_OVERRIDE_KEYS.contains(&k);
-        match (per_variant, value, config.get(key)) {
+        match (merges_by_variant(k), value, config.get(key)) {
             (true, Value::Array(own), Some(Value::Array(parent))) => {
                 let merged = merge_by_variant(
                     key,
@@ -441,6 +439,12 @@ fn merge_user_level(
             }
         }
     }
+}
+
+/// Whether a preset's list for `key` is merged into its parent's one variant
+/// at a time. Any other list replaces the parent's as a whole.
+pub(crate) fn merges_by_variant(key: &str) -> bool {
+    FILAMENT_VARIANT_KEYS.contains(&key) && !FILAMENT_OVERRIDE_KEYS.contains(&key)
 }
 
 /// `own` merged into `parent` as Bambu Studio's `set_only_diff` merges a
@@ -496,7 +500,7 @@ fn merge_by_variant(
 }
 
 /// An array of strings, as text; `None` when `value` isn't one.
-fn text_array(value: Option<&Value>) -> Option<Vec<String>> {
+pub(crate) fn text_array(value: Option<&Value>) -> Option<Vec<String>> {
     match value? {
         Value::Array(items) => Some(
             items

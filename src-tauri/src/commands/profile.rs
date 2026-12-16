@@ -816,10 +816,10 @@ fn in_field_shape(
             _ => Err(format!("{key} holds text.")),
         };
     }
-    let serde_json::Value::String(text) = &new else {
-        return Ok(new);
+    let is_number = |p: &str| {
+        let number = p.trim_end_matches('%').parse::<f64>();
+        number.is_ok_and(f64::is_finite)
     };
-    let is_number = |p: &str| p.trim_end_matches('%').parse::<f64>().is_ok();
     let is_value = |p: &str| p == "nil" || is_number(p);
     let old: Vec<&str> = match current {
         Some(serde_json::Value::Array(old)) => {
@@ -835,6 +835,24 @@ fn in_field_shape(
             }
         }
         _ => Vec::new(),
+    };
+    // "nil" or nothing doesn't say what the field is for.
+    let holds_numbers = key != CURVE_KEY
+        && (old.iter().any(|v| is_number(v))
+            || (is_variant_key(key) && !VARIANT_TEXT_KEYS.contains(&key)));
+    let text = match &new {
+        serde_json::Value::String(text) => text,
+        serde_json::Value::Array(items) => {
+            let fits = |v: &serde_json::Value| {
+                v.as_str()
+                    .is_some_and(|text| !holds_numbers || is_value(text.trim()))
+            };
+            if (holds_numbers && items.is_empty()) || !items.iter().all(fits) {
+                return Err(format!("{key} can't hold {new}."));
+            }
+            return Ok(new);
+        }
+        _ => return Err(format!("{key} holds a list of values.")),
     };
     let parts = comma_parts(text);
     let values = if key == "compatible_printers" {
@@ -858,9 +876,6 @@ fn in_field_shape(
             return Err("Enter a value. Press Escape to keep the old one.".to_string());
         }
         if parts.is_empty() || !parts.iter().all(|p| is_value(p)) {
-            // "nil" or nothing doesn't say what the field is for.
-            let holds_numbers = old.iter().any(|v| is_number(v))
-                || (is_variant_key(key) && !VARIANT_TEXT_KEYS.contains(&key));
             if holds_numbers {
                 return Err(format!("\"{text}\" isn't a number."));
             }
@@ -1086,7 +1101,7 @@ pub fn extract_specs_from_profile(
 ///
 /// Writes only the specs that differ from `opened`, the ones the form was
 /// filled with. Returns the updated ProfileDetail.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_profile_specs(
     path: String,
     opened: crate::scraper::types::FilamentSpecs,
@@ -1095,6 +1110,9 @@ pub fn save_profile_specs(
     let file_path = std::path::Path::new(&path);
     assert_in_user_filament_dir(file_path, true)?;
 
+    // Reading the parents takes a while, so the preset itself is read last.
+    let read = read_profile(file_path).map_err(|e| e.to_string())?;
+    let read = super::analyzer::as_read(&read);
     let mut profile = read_profile(file_path).map_err(|e| e.to_string())?;
 
     // The preset is bound to a printer and nozzle: edited specs describe the
@@ -1105,7 +1123,7 @@ pub fn save_profile_specs(
         .or_else(|| profile.name().map(|n| n.to_string()))
         .unwrap_or_default();
     let diameter = crate::profile::nozzle::parse_nozzle_diameter(&nozzle_label);
-    if !generator::apply_spec_edits(&mut profile, &opened, &specs, diameter) {
+    if !generator::apply_spec_edits(&mut profile, &read, &opened, &specs, diameter)? {
         return read_profile_command(path);
     }
 
@@ -1881,6 +1899,31 @@ mod tests {
         assert_eq!(
             keep_field_shape("nozzle_temperature", None, json!(215)),
             Ok(json!(["215"]))
+        );
+        // Studio reads "hot" as 0, "0,98" as two values, and nothing after
+        // a list that holds anything but text.
+        for bad in [
+            json!(["hot"]),
+            json!(["0,98"]),
+            json!(["nan"]),
+            json!([]),
+            json!([null]),
+            json!({"a": 1}),
+            json!(null),
+            json!("nan"),
+        ] {
+            let got = keep_field_shape("nozzle_temperature", Some(&temps), bad.clone());
+            assert!(got.is_err(), "{bad}");
+        }
+        let mixed = json!(["nil", "230"]);
+        assert_eq!(
+            keep_field_shape("nozzle_temperature", Some(&temps), mixed.clone()),
+            Ok(mixed)
+        );
+        let vendor = json!(["hot"]);
+        assert_eq!(
+            keep_field_shape("filament_vendor", Some(&json!(["old"])), vendor.clone()),
+            Ok(vendor)
         );
     }
 
