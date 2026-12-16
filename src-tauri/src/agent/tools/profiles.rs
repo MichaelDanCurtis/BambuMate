@@ -203,15 +203,18 @@ async fn write(reg: &ToolRegistry, args: &Value) -> ToolOutput {
         Ok(p) => p,
         Err(e) => return ToolOutput::error(e.to_string()),
     };
+    let keys: Vec<String> = changes.keys().cloned().collect();
+    let raw: &mut Map<String, Value> = profile.raw_mut();
+    for (k, v) in changes {
+        match crate::commands::profile::keep_field_shape(&k, raw.get(&k), v) {
+            Ok(v) => raw.insert(k, v),
+            Err(reason) => return ToolOutput::error(format!("{k}: {reason}")),
+        };
+    }
     let backup = match backup_profile(&path) {
         Ok(b) => b,
         Err(e) => return ToolOutput::error(format!("backup failed: {e}")),
     };
-    let keys: Vec<String> = changes.keys().cloned().collect();
-    let raw: &mut Map<String, Value> = profile.raw_mut();
-    for (k, v) in changes {
-        raw.insert(k, v);
-    }
     match write_profile_edit(&profile, &path) {
         Ok(outcome) => {
             note_new_preset_write(&outcome, &path);

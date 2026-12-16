@@ -466,21 +466,34 @@ fn as_read_with(profile: &FilamentProfile, registry: &ProfileRegistry) -> Filame
 /// Puts the selected recommendations into `profile`'s own fields, and returns
 /// what changed. `read` is the same preset as Bambu Studio reads it.
 ///
-/// Two defects can ask for opposite changes to one setting. The list is
-/// sorted with the most important first, and that one is applied.
+/// Several rules can ask to change one setting. The most important one is
+/// applied; of two equally important ones, the larger change, as a severe
+/// defect matches both its mild and its severe rule.
 fn apply_selected(
     profile: &mut FilamentProfile,
     read: &FilamentProfile,
     recommendations: &[RecommendationDisplay],
     selected: &[String],
 ) -> Vec<AppliedChange> {
-    let mut changes: Vec<AppliedChange> = Vec::new();
+    let step = |rec: &RecommendationDisplay| (rec.recommended_value - rec.current_value).abs();
+    let mut chosen: Vec<&RecommendationDisplay> = Vec::new();
     for rec in recommendations {
-        if !selected.contains(&rec.parameter)
-            || changes.iter().any(|done| done.parameter == rec.parameter)
-        {
+        if !selected.contains(&rec.parameter) {
             continue;
         }
+        match chosen.iter_mut().find(|c| c.parameter == rec.parameter) {
+            None => chosen.push(rec),
+            Some(best) => {
+                if rec.priority < best.priority
+                    || (rec.priority == best.priority && step(rec) > step(best))
+                {
+                    *best = rec;
+                }
+            }
+        }
+    }
+    let mut changes: Vec<AppliedChange> = Vec::new();
+    for rec in chosen {
         let value = with_first_value(
             profile.raw().get(&rec.parameter),
             read.raw().get(&rec.parameter),
@@ -724,8 +737,12 @@ mod tests {
 
         // The high-flow value stays, and nothing else is written.
         let recs = [
+            advice("nozzle_temperature", 245.0, 243.0),
             advice("nozzle_temperature", 245.0, 242.0),
-            advice("nozzle_temperature", 245.0, 248.0),
+            RecommendationDisplay {
+                priority: 2,
+                ..advice("nozzle_temperature", 245.0, 260.0)
+            },
             advice("fan_max_speed", 80.0, 90.0),
         ];
         let changes = apply_selected(&mut mine, &read, &recs, &["nozzle_temperature".into()]);

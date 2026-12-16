@@ -6,7 +6,9 @@ use tracing::{info, warn};
 use walkdir::WalkDir;
 
 use crate::profile::generator;
-use crate::profile::inheritance::{resolve_inheritance, FILAMENT_VARIANT_KEYS};
+use crate::profile::inheritance::{
+    resolve_inheritance, FILAMENT_OVERRIDE_KEYS, FILAMENT_VARIANT_KEYS,
+};
 use crate::profile::paths::BambuPaths;
 use crate::profile::reader::{read_profile, read_profile_metadata};
 use crate::profile::registry::ProfileRegistry;
@@ -715,7 +717,45 @@ pub fn delete_profile(path: String) -> Result<(), String> {
 ///
 /// A number with a comma inside, such as "0,98", is refused: it could be a
 /// decimal comma or two values, and guessing wrong would ruin a print.
-fn keep_field_shape(
+///
+/// Also refused is what makes Bambu Studio give up on the whole preset: a
+/// "nil" where it isn't allowed, after which Studio deletes the file. JSON
+/// numbers in a list, which it can't read either, become text.
+pub(crate) fn keep_field_shape(
+    key: &str,
+    current: Option<&serde_json::Value>,
+    new: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let value = in_field_shape(key, current, as_preset_text(new))?;
+    let holds_nil = |v: &serde_json::Value| match v {
+        serde_json::Value::Array(items) => items.iter().any(|i| i == "nil"),
+        other => other == "nil",
+    };
+    if holds_nil(&value) && !is_variant_key(key) && !current.is_some_and(holds_nil) {
+        return Err(format!(
+            "Bambu Studio doesn't allow \"nil\" for {key} and would drop the whole preset."
+        ));
+    }
+    Ok(value)
+}
+
+/// Whether `key` holds one value per nozzle variant, where "nil" stands for
+/// "not set here".
+fn is_variant_key(key: &str) -> bool {
+    FILAMENT_VARIANT_KEYS.contains(&key) || FILAMENT_OVERRIDE_KEYS.contains(&key)
+}
+
+/// Numbers and switches as the text Bambu Studio's presets hold.
+fn as_preset_text(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Number(n) => n.to_string().into(),
+        serde_json::Value::Bool(on) => if on { "1" } else { "0" }.into(),
+        serde_json::Value::Array(items) => items.into_iter().map(as_preset_text).collect(),
+        other => other,
+    }
+}
+
+fn in_field_shape(
     key: &str,
     current: Option<&serde_json::Value>,
     new: serde_json::Value,
@@ -727,8 +767,12 @@ fn keep_field_shape(
     let old = match current {
         Some(serde_json::Value::Array(old)) => old,
         // Saved as plain text by an earlier version.
-        Some(old @ serde_json::Value::String(_)) if FILAMENT_VARIANT_KEYS.contains(&key) => {
+        Some(old @ serde_json::Value::String(_)) if is_variant_key(key) => {
             repaired = vec![old.clone()];
+            &repaired
+        }
+        None if is_variant_key(key) => {
+            repaired = Vec::new();
             &repaired
         }
         _ => return Ok(new),
@@ -744,6 +788,9 @@ fn keep_field_shape(
         .filter(|p| !p.is_empty())
         .collect();
     let numeric = !parts.is_empty() && parts.iter().all(|p| is_number(p));
+    if held_numbers && !numeric {
+        return Err(format!("\"{text}\" isn't a number."));
+    }
     let comma_in_number = text
         .as_bytes()
         .windows(3)
@@ -1593,11 +1640,43 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_saved_that_makes_bambu_studio_drop_the_preset() {
+        use super::keep_field_shape;
+        use serde_json::json;
+        let fan = json!(["80"]);
+        assert!(keep_field_shape("fan_max_speed", Some(&fan), json!("nil")).is_err());
+        assert!(keep_field_shape("fan_max_speed", Some(&fan), json!(["nil"])).is_err());
+        let retraction = json!(["0.8", "0.8"]);
+        assert_eq!(
+            keep_field_shape(
+                "filament_retraction_length",
+                Some(&retraction),
+                json!("nil")
+            ),
+            Ok(json!(["nil", "nil"]))
+        );
+        // Studio reads lists of text only.
+        let temps = json!(["220", "225"]);
+        for (sent, saved) in [
+            (json!([215, 220.5]), json!(["215", "220.5"])),
+            (json!(215), json!(["215", "215"])),
+        ] {
+            let got = keep_field_shape("nozzle_temperature", Some(&temps), sent);
+            assert_eq!(got, Ok(saved));
+        }
+        assert_eq!(
+            keep_field_shape("nozzle_temperature", None, json!(215)),
+            Ok(json!(["215"]))
+        );
+    }
+
+    #[test]
     fn a_number_is_never_emptied_or_split_by_a_decimal_comma() {
         use super::keep_field_shape;
         use serde_json::json;
         let temps = json!(["220", "225"]);
         assert!(keep_field_shape("nozzle_temperature", Some(&temps), json!(" ")).is_err());
+        assert!(keep_field_shape("nozzle_temperature", Some(&temps), json!("hot")).is_err());
         let notes = json!(["old"]);
         assert_eq!(
             keep_field_shape("filament_notes", Some(&notes), json!("")),

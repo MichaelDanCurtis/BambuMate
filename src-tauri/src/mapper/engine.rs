@@ -66,6 +66,13 @@ impl RuleEngine {
                         (None, _) => continue,
                     };
 
+                    // Bambu Studio reads a bed temperature of 0 as "this
+                    // filament can't go on this plate". Any other number
+                    // would say that it can.
+                    if current == 0.0 && adj.parameter.ends_with("_plate_temp") {
+                        continue;
+                    }
+
                     // Scale adjustment by severity (linear scaling)
                     let raw_delta = match adj.operation {
                         Operation::Increase => adj.amount * defect.severity,
@@ -75,9 +82,20 @@ impl RuleEngine {
 
                     let new_value = current + raw_delta;
 
-                    // Clamp to material-safe range
+                    // Clamp to material-safe range, but never past the current
+                    // value: some presets sit outside the range on purpose
+                    // (foaming PLA has a flow of 0.6), and pulling them into it
+                    // would turn "less" into "more".
                     let (clamped_value, was_clamped) =
                         self.clamp_to_safe_range(&adj.parameter, new_value, material);
+                    let clamped_value = match adj.operation {
+                        Operation::Increase => clamped_value.max(current),
+                        Operation::Decrease => clamped_value.min(current),
+                        Operation::Set => clamped_value,
+                    };
+                    if was_clamped && clamped_value == current {
+                        continue;
+                    }
 
                     recommendations.push(Recommendation {
                         defect: defect.defect_type.clone(),
@@ -241,6 +259,72 @@ mod tests {
         values.insert("fan_max_speed".to_string(), 70.0);
         values.insert("cool_plate_temp".to_string(), 60.0);
         values
+    }
+
+    fn advice(
+        defect: &str,
+        severity: f32,
+        parameter: &str,
+        current: f32,
+        material: MaterialType,
+    ) -> Vec<f32> {
+        let defects = [DetectedDefect {
+            defect_type: defect.to_string(),
+            severity,
+            confidence: 0.9,
+        }];
+        let values = HashMap::from([(parameter.to_string(), current)]);
+        make_engine()
+            .evaluate(&defects, &values, &material)
+            .recommendations
+            .into_iter()
+            .filter(|r| r.parameter == parameter)
+            .map(|r| r.recommended_value)
+            .collect()
+    }
+
+    #[test]
+    fn a_value_outside_the_safe_range_never_moves_the_wrong_way() {
+        let flow = |from| {
+            advice(
+                "over_extrusion",
+                0.6,
+                "filament_flow_ratio",
+                from,
+                MaterialType::PLA,
+            )
+        };
+        assert_eq!(flow(0.6), [0.0; 0], "less flow must not become 0.85");
+        assert!(flow(1.0)[0] < 1.0);
+        let hotter = |from| {
+            advice(
+                "layer_adhesion",
+                0.6,
+                "nozzle_temperature",
+                from,
+                MaterialType::PLA,
+            )
+        };
+        assert_eq!(hotter(240.0), [0.0; 0], "hotter must not become colder");
+        assert!(hotter(210.0)[0] > 210.0);
+    }
+
+    #[test]
+    fn a_plate_the_filament_cannot_use_stays_that_way() {
+        let warp = |from| advice("warping", 0.6, "cool_plate_temp", from, MaterialType::PETG);
+        assert_eq!(warp(0.0), [0.0; 0]);
+        assert!(warp(60.0)[0] > 60.0);
+    }
+
+    #[test]
+    fn a_value_the_preset_does_not_hold_gets_no_advice() {
+        let defects = [DetectedDefect {
+            defect_type: "stringing".to_string(),
+            severity: 0.8,
+            confidence: 0.9,
+        }];
+        let result = make_engine().evaluate(&defects, &HashMap::new(), &MaterialType::PLA);
+        assert!(result.recommendations.is_empty());
     }
 
     #[test]
