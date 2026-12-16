@@ -129,15 +129,39 @@ pub fn extract(html: &str, filament_name: &str) -> FilamentSpecs {
 // ─── JSON-LD ────────────────────────────────────────────────────────────────
 
 /// The page's JSON-LD scripts, as written.
-pub(crate) fn json_ld_blocks(html: &str) -> Vec<String> {
+pub(crate) fn json_ld_blocks(document: &Html) -> Vec<String> {
     let Ok(script_sel) = Selector::parse("script[type='application/ld+json']") else {
         return Vec::new();
     };
-    Html::parse_document(html)
+    document
         .select(&script_sel)
         .map(|el| el.text().collect::<String>().trim().to_string())
         .filter(|json| !json.is_empty())
         .collect()
+}
+
+/// The page's title and descriptions, which a visitor doesn't see in its text.
+pub(crate) fn head_lines(document: &Html) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut add = |line: String| {
+        let line = line.trim().to_string();
+        if !line.is_empty() && !lines.contains(&line) {
+            lines.push(line);
+        }
+    };
+    if let Ok(title) = Selector::parse("head title") {
+        document
+            .select(&title)
+            .for_each(|el| add(el.text().collect()));
+    }
+    let described = "meta[name='description'], meta[property='og:description']";
+    if let Ok(meta) = Selector::parse(described) {
+        document
+            .select(&meta)
+            .filter_map(|el| el.value().attr("content"))
+            .for_each(|content| add(content.to_string()));
+    }
+    lines
 }
 
 fn try_json_ld(document: &Html, specs: &mut FilamentSpecs, confidence: &mut f32) -> bool {

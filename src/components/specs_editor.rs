@@ -46,16 +46,24 @@ pub fn SpecsEditor(
     #[prop(default = "Back")] cancel_label: &'static str,
     #[prop(default = true)] show_printer: bool,
     #[prop(default = true)] fill_defaults: bool,
+    /// What Reset goes back to, when that isn't `specs`: the user is returning
+    /// to values they already edited. Those are shown exactly as they left them.
+    #[prop(optional_no_strip)]
+    reset_to: Option<FilamentSpecs>,
     /// The action is running: it can't be started again or left.
     #[prop(into, default = false.into())]
     busy: Signal<bool>,
 ) -> impl IntoView {
     // Optionally fill in derived defaults
+    let returning = reset_to.is_some();
     let mut specs = specs;
+    let mut original = reset_to.unwrap_or_else(|| specs.clone());
     if fill_defaults {
-        specs.fill_derived_defaults();
+        original.fill_derived_defaults();
+        if !returning {
+            specs.fill_derived_defaults();
+        }
     }
-    let original = specs.clone();
 
     // Printer selector
     let fallback_target_printers = commands::default_target_printer_options();

@@ -657,6 +657,7 @@ fn build_api_client() -> Result<reqwest::Client, String> {
     }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
+        .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
     // If two threads race here, only one wins — cheap.
@@ -671,6 +672,18 @@ const CLOUD_REPLY_TOKENS: u32 = 8192;
 
 pub(crate) fn reply_tokens(provider: &str, model: &str) -> u32 {
     crate::model_catalog::reply_tokens(provider, model, CLOUD_REPLY_TOKENS)
+}
+
+/// Longest a cloud model may take to answer. Replies aren't streamed, and a
+/// reasoning model that uses the whole [`CLOUD_REPLY_TOKENS`] needs minutes.
+pub(crate) const CLOUD_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Being offline shows long before that.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(crate) fn cloud_timeout_message(api: &str, provider: &str) -> String {
+    let seconds = CLOUD_TIMEOUT.as_secs();
+    format!("{api} timeout after {seconds}s for provider '{provider}'")
 }
 
 /// Handle API response: check status and extract body text.
@@ -723,12 +736,13 @@ async fn call_claude(
         .header("x-api-key", api_key)
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
+        .timeout(CLOUD_TIMEOUT)
         .json(&body)
         .send()
         .await
         .map_err(|e| {
             let msg = if e.is_timeout() {
-                format!("LLM API timeout after 60s for provider 'claude'")
+                cloud_timeout_message("LLM API", "claude")
             } else {
                 format!("LLM API request failed for claude: {}", e)
             };
@@ -750,22 +764,58 @@ async fn call_claude(
 
 /// The answer in a Claude Messages API reply: its first text block. Current
 /// models think before they answer unless told otherwise, so `content` often
-/// starts with a `thinking` block. An answer that was cut off is an error: half
-/// of a JSON object can't be read, and the reason is worth more than that.
+/// starts with a `thinking` block.
 pub(crate) fn claude_reply_text(reply: &serde_json::Value) -> Result<String, String> {
     let text = reply["content"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|block| block["type"] == "text")
-        .find_map(|block| block["text"].as_str().filter(|t| !t.trim().is_empty()));
-    match (reply["stop_reason"].as_str(), text) {
-        (Some("max_tokens"), _) => {
-            Err("Claude used up its reply limit before finishing. Try again.".to_string())
-        }
-        (Some("refusal"), _) => Err("Claude declined to answer this request.".to_string()),
-        (_, Some(text)) => Ok(text.to_string()),
-        (_, None) => Err("No text content in Claude API response".to_string()),
+        .filter_map(|block| block["text"].as_str())
+        .find(|text| !text.trim().is_empty());
+    let stop = reply["stop_reason"].as_str();
+    finished_answer(
+        text,
+        stop == Some("max_tokens"),
+        stop == Some("refusal"),
+        "Claude",
+    )
+}
+
+/// The answer in an OpenAI-style chat reply, which Kimi, OpenRouter and local
+/// servers send too.
+pub(crate) fn chat_reply_text(reply: &serde_json::Value, who: &str) -> Result<String, String> {
+    let choice = &reply["choices"][0];
+    let message = &choice["message"];
+    let stop = choice["finish_reason"].as_str();
+    finished_answer(
+        message["content"].as_str(),
+        stop == Some("length"),
+        stop == Some("content_filter") || message["refusal"].is_string(),
+        who,
+    )
+}
+
+/// `text`, or why there is none. An answer that was cut off counts only if
+/// its JSON is complete: otherwise the reason says more than a parse error.
+fn finished_answer(
+    text: Option<&str>,
+    cut_off: bool,
+    declined: bool,
+    who: &str,
+) -> Result<String, String> {
+    if declined {
+        return Err(format!("{who} declined to answer this request."));
+    }
+    let whole = |text: &str| {
+        serde_json::from_str::<serde::de::IgnoredAny>(&strip_markdown_json(text)).is_ok()
+    };
+    match text.filter(|text| !text.trim().is_empty()) {
+        Some(text) if !cut_off || whole(text) => Ok(text.to_string()),
+        _ if cut_off => Err(format!(
+            "{who} used up its reply limit before finishing. Try again."
+        )),
+        _ => Err(format!("{who} sent a reply without an answer. Try again.")),
     }
 }
 
@@ -798,12 +848,13 @@ async fn call_openai(
         .post("https://api.openai.com/v1/chat/completions")
         .header("Authorization", format!("Bearer {}", api_key))
         .header("content-type", "application/json")
+        .timeout(CLOUD_TIMEOUT)
         .json(&body)
         .send()
         .await
         .map_err(|e| {
             let msg = if e.is_timeout() {
-                format!("LLM API timeout after 60s for provider 'openai'")
+                cloud_timeout_message("LLM API", "openai")
             } else {
                 format!("LLM API request failed for openai: {}", e)
             };
@@ -820,14 +871,7 @@ async fn call_openai(
         msg
     })?;
 
-    resp_json["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
-            let msg = "No content in OpenAI API response".to_string();
-            error!("{}", msg);
-            msg
-        })
+    chat_reply_text(&resp_json, "OpenAI").inspect_err(|msg| error!("{}", msg))
 }
 
 /// Call the Kimi (Moonshot) API.
@@ -851,12 +895,13 @@ async fn call_kimi(api_key: &str, model: &str, prompt: &str) -> Result<String, S
         .post("https://api.moonshot.cn/v1/chat/completions")
         .header("Authorization", format!("Bearer {}", api_key))
         .header("content-type", "application/json")
+        .timeout(CLOUD_TIMEOUT)
         .json(&body)
         .send()
         .await
         .map_err(|e| {
             let msg = if e.is_timeout() {
-                format!("LLM API timeout after 60s for provider 'kimi'")
+                cloud_timeout_message("LLM API", "kimi")
             } else {
                 format!("LLM API request failed for kimi: {}", e)
             };
@@ -873,14 +918,7 @@ async fn call_kimi(api_key: &str, model: &str, prompt: &str) -> Result<String, S
         msg
     })?;
 
-    resp_json["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
-            let msg = "No content in Kimi API response".to_string();
-            error!("{}", msg);
-            msg
-        })
+    chat_reply_text(&resp_json, "Kimi").inspect_err(|msg| error!("{}", msg))
 }
 
 /// Call the OpenRouter API with JSON output.
@@ -910,12 +948,13 @@ async fn call_openrouter(
         .post("https://openrouter.ai/api/v1/chat/completions")
         .header("Authorization", format!("Bearer {}", api_key))
         .header("content-type", "application/json")
+        .timeout(CLOUD_TIMEOUT)
         .json(&body)
         .send()
         .await
         .map_err(|e| {
             let msg = if e.is_timeout() {
-                format!("LLM API timeout after 60s for provider 'openrouter'")
+                cloud_timeout_message("LLM API", "openrouter")
             } else {
                 format!("LLM API request failed for openrouter: {}", e)
             };
@@ -932,14 +971,7 @@ async fn call_openrouter(
         msg
     })?;
 
-    resp_json["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
-            let msg = "No content in OpenRouter API response".to_string();
-            error!("{}", msg);
-            msg
-        })
+    chat_reply_text(&resp_json, "OpenRouter").inspect_err(|msg| error!("{}", msg))
 }
 
 /// Call a local OpenAI-compatible server (LM Studio, Ollama, etc.).
@@ -1036,14 +1068,7 @@ async fn call_local(api_key: &str, model: &str, prompt: &str) -> Result<String, 
         msg
     })?;
 
-    resp_json["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
-            let msg = "No content in local server response".to_string();
-            error!("{}", msg);
-            msg
-        })
+    chat_reply_text(&resp_json, "The local server").inspect_err(|msg| error!("{}", msg))
 }
 
 #[cfg(test)]
@@ -1263,7 +1288,7 @@ mod tests {
         let why = |stop: &str| claude_reply_text(&reply(stop)).unwrap_err();
         assert!(why("max_tokens").contains("reply limit"));
         assert!(why("refusal").contains("declined"));
-        assert!(why("end_turn").contains("No text content"));
+        assert!(why("end_turn").contains("without an answer"));
         assert!(claude_reply_text(&serde_json::json!({})).is_err());
         let cut_off = serde_json::json!({
             "stop_reason": "max_tokens",
@@ -1272,6 +1297,32 @@ mod tests {
         assert!(claude_reply_text(&cut_off)
             .unwrap_err()
             .contains("reply limit"));
+    }
+
+    #[test]
+    fn a_chat_reply_without_an_answer_says_why() {
+        let read = |stop: &str, content: serde_json::Value| {
+            let reply = serde_json::json!({
+                "choices": [{"finish_reason": stop, "message": {"content": content}}]
+            });
+            chat_reply_text(&reply, "Kimi")
+        };
+        assert_eq!(read("stop", "{}".into()).unwrap(), "{}");
+        assert!(read("length", "".into())
+            .unwrap_err()
+            .contains("reply limit"));
+        assert!(read("length", "{\"a\":".into())
+            .unwrap_err()
+            .contains("reply limit"));
+        // Padding after a complete answer is no reason to lose it.
+        assert!(read("length", "{\"a\":1}  \n \n".into()).is_ok());
+        assert!(read("content_filter", "".into())
+            .unwrap_err()
+            .contains("declined"));
+        assert!(read("stop", serde_json::Value::Null)
+            .unwrap_err()
+            .contains("without an answer"));
+        assert!(chat_reply_text(&serde_json::json!({}), "Kimi").is_err());
     }
 
     #[test]

@@ -57,6 +57,15 @@ pub fn FilamentSearchPage() -> impl IntoView {
 
     // Specs state (after fetching)
     let (current_specs, set_current_specs) = signal::<Option<FilamentSpecs>>(None);
+    // The specs as last edited in the editor, and what they were before any
+    // edit. Says nothing about `current_specs` once those are something else.
+    let edited_from = StoredValue::new(None::<(FilamentSpecs, FilamentSpecs)>);
+    let before_edits = move |specs: &FilamentSpecs| {
+        edited_from.with_value(|pair| {
+            let (edited, before) = pair.as_ref()?;
+            (edited == specs).then(|| before.clone())
+        })
+    };
 
     // Editor state (between FilamentCard and ProfilePreview)
     let (show_editor, set_show_editor) = signal(false);
@@ -477,7 +486,7 @@ pub fn FilamentSearchPage() -> impl IntoView {
             // A search started meanwhile: these profiles are for the filament
             // the user has left, and would show under the new one.
             let still_here = show_editor.try_get_untracked() == Some(true)
-                && current_specs.try_get_untracked() == Some(generating_for);
+                && current_specs.try_get_untracked().as_ref() == Some(&generating_for);
             if !still_here {
                 return;
             }
@@ -487,6 +496,10 @@ pub fn FilamentSearchPage() -> impl IntoView {
             // Back from here returns to the values as edited. Set once the
             // editor is gone, as a new value redraws it.
             set_specs_from_merge.set(true);
+            if let Some(shown) = generating_for {
+                let before = before_edits(&shown).unwrap_or(shown);
+                edited_from.set_value(Some((edited_specs.clone(), before)));
+            }
             set_current_specs.set(Some(edited_specs));
         });
     };
@@ -1037,6 +1050,7 @@ pub fn FilamentSearchPage() -> impl IntoView {
                         return Some(view! {
                             <div class="editor-section">
                                 <SpecsEditor
+                                    reset_to=before_edits(&specs)
                                     specs=specs
                                     on_generate=move |request: GenerateRequest| do_generate_with_specs(request)
                                     on_cancel=move |_| cancel_editor()

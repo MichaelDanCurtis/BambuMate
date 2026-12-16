@@ -816,6 +816,25 @@ async function driveApp(browserType, engine, baseUrl) {
       );
     });
 
+    await step(run, page, "Reset after Back returns to the values from before the edits", async () => {
+      const field = (label) => page.locator(`.specs-editor .spec-field:has(.spec-field-label:text-is("${label}")) input`);
+      await doneStep("Tune").click();
+      await field("Cost").waitFor({ timeout: 5000 });
+      if ((await field("Cost").inputValue()) !== "31.5") throw new Error(`Back shows ${await field("Cost").inputValue()}, not the edit`);
+      await field("Density").fill("");
+      await page.click('.editor-section button:has-text("Generate Profile")');
+      await page.waitForSelector(".profile-preview", { timeout: 20000 });
+      await doneStep("Tune").click();
+      await field("Cost").waitFor({ timeout: 5000 });
+      if ((await field("Density").inputValue()) !== "") throw new Error("a cleared field came back filled");
+      await page.click('.specs-editor button:has-text("Reset")');
+      const cost = await field("Cost").inputValue();
+      if (cost !== "21.99") throw new Error(`Reset went to ${cost}`);
+      if ((await field("Density").inputValue()) !== "1.24") throw new Error("Reset left the cleared field empty");
+      await page.click('.editor-section button:has-text("Generate Profile")');
+      await page.waitForSelector(".profile-preview", { timeout: 20000 });
+    });
+
     await step(run, page, "Back is blocked while a profile is installing", async () => {
       await withFixtures(
         { install_generated_profile: { __hold: "install-back", answer: FIXTURES.install_generated_profile } },
@@ -1139,6 +1158,23 @@ async function driveApp(browserType, engine, baseUrl) {
     await page.waitForTimeout(200);
     const after = (await callsOf("update_profile_field")).length;
     if (after !== before) throw new Error("an unchanged field was saved");
+  });
+
+  await step(run, page, "renaming the open preset renames it in the list", async () => {
+    const [first, ...others] = FIXTURES.list_profiles;
+    const raw = JSON.parse(FIXTURES.read_profile_command.raw_json);
+    const renamed = { ...FIXTURES.read_profile_command, name: "Renamed PLA", raw_json: JSON.stringify({ ...raw, name: "Renamed PLA" }) };
+    await withFixtures(
+      { list_profiles: [{ ...first, name: "Renamed PLA" }, ...others], update_profile_field: renamed },
+      async () => {
+        await page.locator("tr:has(td.field-key)", { hasText: raw.name }).first().locator("td.field-value span").first().click();
+        await page.locator(".field-edit-input").fill("Renamed PLA");
+        await page.locator(".field-edit-input").press("Enter");
+        await page.locator(".profile-list-item", { hasText: "Renamed PLA" }).waitFor({ timeout: 5000 });
+      }
+    );
+    await page.evaluate(() => window.__emit("agent://ui", { action: "refresh", what: "profiles" }));
+    await page.locator(".profile-list-item", { hasText: "Renamed PLA" }).waitFor({ state: "detached", timeout: 5000 });
   });
 
   await step(run, page, "saving edited specs sends the other values back as they were", async () => {

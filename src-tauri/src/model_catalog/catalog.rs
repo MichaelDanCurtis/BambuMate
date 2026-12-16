@@ -87,13 +87,17 @@ pub async fn get_catalog(app: &AppHandle, provider: &str) -> Vec<CatalogEntry> {
 }
 
 /// What to use when the live catalog can't be read: the last copy saved, old
-/// or not, before the snapshot the app shipped with. The snapshot is always
-/// the older of the two and may not know the user's model.
+/// or not, plus what only the snapshot the app shipped with knows. Either can
+/// be the newer one, as an update brings a new snapshot.
 fn offline_entries(app: &AppHandle, provider: &str) -> Vec<CatalogEntry> {
-    disk_read(app, provider)
-        .map(|cache| cache.entries)
-        .filter(|entries| !entries.is_empty())
-        .unwrap_or_else(|| bundled_snapshot(provider))
+    let saved = disk_read(app, provider).map(|cache| cache.entries);
+    with_missing(saved.unwrap_or_default(), bundled_snapshot(provider))
+}
+
+fn with_missing(mut entries: Vec<CatalogEntry>, more: Vec<CatalogEntry>) -> Vec<CatalogEntry> {
+    let known: std::collections::HashSet<String> = entries.iter().map(|e| e.id.clone()).collect();
+    entries.extend(more.into_iter().filter(|e| !known.contains(&e.id)));
+    entries
 }
 
 /// The model to use when the user never chose one: the recommended one of
@@ -713,6 +717,17 @@ mod tests {
             assert_eq!(reply_tokens(provider, &model, 8192), 8192, "{model}");
         }
         assert_eq!(reply_tokens("openai", "not-a-model", 8192), 8192);
+    }
+
+    #[test]
+    fn offline_the_saved_catalog_is_completed_from_the_bundled_one() {
+        let bundled = bundled_snapshot("claude");
+        let mut saved = vec![bundled[0].clone()];
+        saved[0].name = "As saved".into();
+        let merged = with_missing(saved, bundled.clone());
+        assert_eq!(merged.len(), bundled.len());
+        assert_eq!(merged[0].name, "As saved");
+        assert_eq!(with_missing(vec![], bundled.clone()).len(), bundled.len());
     }
 
     #[test]

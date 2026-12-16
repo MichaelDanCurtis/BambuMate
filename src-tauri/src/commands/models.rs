@@ -347,9 +347,11 @@ pub async fn validate_model(
         &model,
         &api_key,
     );
-    // Both at once, except on a local server: it would queue the second one,
-    // which could then time out waiting for the first.
-    let (text_result, vision_result) = if provider == "local" {
+    // Both at once, except on a local server, which would queue the second one
+    // until it times out, and on Kimi, which refuses a request over the
+    // account's limit of simultaneous ones.
+    let one_at_a_time = matches!(provider.as_str(), "local" | "kimi");
+    let (text_result, vision_result) = if one_at_a_time {
         (text_check.await, vision_check.await)
     } else {
         tokio::join!(text_check, vision_check)

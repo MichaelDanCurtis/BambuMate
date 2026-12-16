@@ -1353,6 +1353,10 @@ mod tests {
         let uploads = data.path().join("agent-uploads");
         fs::create_dir_all(&uploads).unwrap();
         fs::write(uploads.join("x.png"), "png").unwrap();
+        // Left behind by a quit that came before the deleting was done.
+        let unfinished = data.path().join("agent-trash/earlier");
+        fs::create_dir_all(&unfinished).unwrap();
+        fs::write(unfinished.join("y.png"), "png").unwrap();
 
         let _svc = AgentService::new(
             vec![],

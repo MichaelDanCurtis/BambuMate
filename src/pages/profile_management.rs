@@ -277,6 +277,9 @@ pub fn ProfileManagementPage() -> impl IntoView {
                     if still_open(&path) {
                         set_selected_detail.set(Some(detail));
                     }
+                    if field == "name" || field == "filament_type" {
+                        load_profiles();
+                    }
                     set_action_success.set(Some(format!("Updated '{}'", field)));
                 }
                 Err(e) => set_action_error.set(Some(e)),

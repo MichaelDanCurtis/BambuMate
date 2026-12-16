@@ -228,8 +228,12 @@ SOURCE TEXT:
 /// Most bytes of a page sent to the AI.
 const PAGE_LIMIT: usize = 50_000;
 
-/// Most of those bytes the page's structured data may take.
-const JSON_LD_LIMIT: usize = 15_000;
+/// Most of those bytes the page's title, descriptions and JSON-LD may take.
+const STRUCTURED_LIMIT: usize = 15_000;
+
+/// A page with less text than this is built by its scripts. Its start, as
+/// HTML, is then the best there is to send.
+const MIN_PAGE_TEXT: usize = 500;
 
 /// Whether `html` is too long to send as it is, so `page_for_prompt` sends
 /// its text instead.
@@ -237,10 +241,12 @@ fn page_is_sent_as_text(html: &str) -> bool {
     html.len() > PAGE_LIMIT
 }
 
-/// The page's structured data, as far as it is sent.
+/// What the page says about itself outside its text, as far as it is sent.
 fn structured_data(html: &str) -> String {
-    let data = super::html_extractor::json_ld_blocks(html).join("\n");
-    crate::str_utils::safe_prefix(&data, JSON_LD_LIMIT).to_string()
+    let document = scraper::Html::parse_document(html);
+    let mut data = super::html_extractor::head_lines(&document);
+    data.extend(super::html_extractor::json_ld_blocks(&document));
+    crate::str_utils::safe_prefix(&data.join("\n"), STRUCTURED_LIMIT).to_string()
 }
 
 /// Whether the AI was sent all of the page's text, so asking again with the
@@ -263,10 +269,12 @@ fn page_for_prompt(html: &str) -> String {
     let data = structured_data(html);
     let text = super::http_client::ScraperHttpClient::html_to_text(html);
     let text = crate::str_utils::safe_prefix(&text, PAGE_LIMIT - data.len());
-    if data.is_empty() {
+    if text.trim().len() < MIN_PAGE_TEXT && !data.contains('{') {
+        crate::str_utils::safe_prefix(html, PAGE_LIMIT).to_string()
+    } else if data.is_empty() {
         text.to_string()
     } else {
-        format!("JSON-LD:\n{data}\n\nPAGE TEXT:\n{text}")
+        format!("PAGE TITLE, DESCRIPTION AND JSON-LD:\n{data}\n\nPAGE TEXT:\n{text}")
     }
 }
 
@@ -860,7 +868,8 @@ mod tests {
     #[test]
     fn a_long_page_is_sent_as_its_text_and_structured_data() {
         let html = format!(
-            "<html><head><script>{}</script>\
+            "<html><head><title>PolyTerra</title>\
+             <meta name=\"description\" content=\"Prints at 205\u{b0}C\"><script>{}</script>\
              <script type=\"application/ld+json\">{{\"name\":\"PolyTerra\"}}</script></head>\
              <body><p>Nozzle 190-230\u{b0}C</p></body></html>",
             "var x = 1;".repeat(20_000)
@@ -869,11 +878,20 @@ mod tests {
         let prompt = build_html_extraction_prompt("PolyTerra PLA", &html);
         assert!(prompt.contains("Nozzle 190-230\u{b0}C"));
         assert!(prompt.contains("{\"name\":\"PolyTerra\"}"));
+        assert!(prompt.contains("Prints at 205\u{b0}C"));
         assert!(!prompt.contains("var x = 1;"));
+
+        // Built by scripts, so it has no text to send.
+        let scripted = format!(
+            "<head><title>PLA</title></head><script>data={{temp:210}};{}</script>",
+            "var x = 1;".repeat(20_000)
+        );
+        assert!(page_for_prompt(&scripted).contains("temp:210"));
+        assert!(page_for_prompt(&scripted).len() <= PAGE_LIMIT);
 
         // However much text a page has, the prompt stays bounded.
         let wordy = format!("<body><p>{}</p></body>", "wörds ".repeat(50_000));
-        assert!(page_for_prompt(&wordy).len() <= PAGE_LIMIT + 50);
+        assert!(page_for_prompt(&wordy).len() <= PAGE_LIMIT + 100);
         assert!(!all_text_was_sent(&wordy), "the rest was cut off");
     }
 
