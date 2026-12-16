@@ -79,8 +79,7 @@ fn latest_backup(profile: &Path) -> Option<PathBuf> {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with(&format!("{stem}_")))
-                .unwrap_or(false)
+                .is_some_and(|n| crate::profile::writer::is_backup_of(&stem, n))
         })
         .collect();
     matches.sort();

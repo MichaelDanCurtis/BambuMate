@@ -133,6 +133,12 @@ pub(crate) fn decimal(value: f32) -> String {
     }
 }
 
+/// Whether Bambu Studio accepts "nil" for this field of a preset. Where it
+/// doesn't, "nil" makes it drop the whole preset.
+pub(crate) fn may_be_nil(key: &str) -> bool {
+    merges_by_variant(key) && key != "slow_down_min_speed"
+}
+
 /// The list to write when a field's value becomes `new`. A preset can hold
 /// one value per nozzle variant, and BambuMate shows and reasons about the
 /// first: the others change with it only where they were the same. A
@@ -142,52 +148,70 @@ pub(crate) fn decimal(value: f32) -> String {
 /// `own` is the preset's file; `read` is the preset as Bambu Studio reads it,
 /// where a value the file leaves out or sets to "nil" is the parent's. The
 /// two may list the variants in another order, so they are matched by name.
+/// `seen` is the one of the two whose first value the change is about.
 ///
-/// `None` when neither holds a list for `key`.
+/// `None` when neither holds a list for `key`; an error when the file has no
+/// place for the value of that variant.
 pub(crate) fn with_first_value(
     own: &FilamentProfile,
     read: &FilamentProfile,
+    seen: &FilamentProfile,
     key: &str,
     new: &str,
-) -> Option<serde_json::Value> {
+) -> Result<Option<serde_json::Value>, String> {
     let list = |profile: &FilamentProfile, key: &str| {
         text_array(profile.raw().get(key)).filter(|items| !items.is_empty())
     };
     let own_values = list(own, key);
-    let shown = list(read, key).or_else(|| own_values.clone())?;
+    let Some(shown) = list(read, key).or_else(|| own_values.clone()) else {
+        return Ok(None);
+    };
 
     // For each value in the file, which of `shown` is the same variant's.
     let shown_names = list(read, FILAMENT_VARIANT_NAMES).unwrap_or_default();
     let own_names = list(own, FILAMENT_VARIANT_NAMES).unwrap_or_else(|| shown_names.clone());
-    let by_name: Vec<Option<usize>> = own_names
-        .iter()
-        .map(|name| shown_names.iter().position(|shown| shown == name))
-        .collect();
-    let named =
-        merges_by_variant(key) && shown_names.len() == shown.len() && by_name.contains(&Some(0));
-    let slots = if named {
-        by_name
+    let named = merges_by_variant(key) && shown_names.len() == shown.len();
+    let slots: Vec<Option<usize>> = if named {
+        own_names
+            .iter()
+            .map(|name| shown_names.iter().position(|shown| shown == name))
+            .collect()
     } else {
         (0..shown.len()).map(Some).collect()
     };
+    // Which value of the file changes.
+    let target = if named {
+        let seen_names = list(seen, FILAMENT_VARIANT_NAMES);
+        let name = &seen_names.as_ref().unwrap_or(&shown_names)[0];
+        own_names.iter().position(|own| own == name).ok_or_else(|| {
+            format!("{key}: this preset has no value of its own for the {name} nozzle. Change it in the preset it is based on.")
+        })?
+    } else {
+        0
+    };
+    let before = slots[target].map(|slot| &shown[slot]);
+    // "nil" leaves a value to a parent that couldn't be read, so it says
+    // nothing about being the same. For a list that is never merged, such as
+    // the retraction, it is the printer's own value.
+    let before = before.filter(|value| *value != "nil" || !merges_by_variant(key));
     // Bambu Studio fills a short list up with its first value.
     let own_values = own_values.filter(|own| named || own.len() == shown.len());
     let own_value = |i: usize| own_values.as_ref().map(|own| own.get(i).unwrap_or(&own[0]));
 
     let values = slots.iter().enumerate().map(|(i, slot)| {
         let value = slot.map(|slot| &shown[slot]);
-        // "nil" leaves a value to a parent that couldn't be read, so it says
-        // nothing about being the same. For a list that is never merged, such
-        // as the retraction, it is the printer's own value.
-        let unknown = shown[0] == "nil" && merges_by_variant(key);
-        let same = value == Some(&shown[0]) && !unknown;
-        if *slot == Some(0) || same {
+        if i == target || (value.is_some() && value == before) {
             new
+        } else if let Some(own) = own_value(i) {
+            own
+        } else if named && may_be_nil(key) {
+            // Still the parent's.
+            "nil"
         } else {
-            own_value(i).or(value).map_or("nil", String::as_str)
+            value.map_or(new, String::as_str)
         }
     });
-    Some(values.collect())
+    Ok(Some(values.collect()))
 }
 
 /// Writes the specs the user changed in an existing preset, and nothing
@@ -239,10 +263,12 @@ pub fn apply_spec_edits(
                 );
             }
         }
-        let value = field
-            .get_first_array_value(key)
-            .and_then(|new| with_first_value(profile, read, key, new))
-            .unwrap_or_else(|| field.raw()[key].clone());
+        // The form shows the first value of the preset's own file.
+        let value = match field.get_first_array_value(key) {
+            Some(new) => with_first_value(profile, read, profile, key, new)?,
+            None => None,
+        };
+        let value = value.unwrap_or_else(|| field.raw()[key].clone());
         if profile.raw().get(key) != Some(&value) {
             profile.raw_mut().insert(key.to_string(), value);
             changed = true;
@@ -909,10 +935,18 @@ mod tests {
             "nozzle_temperature": ["230", "220"],
             "filament_flow_ratio": ["nil", "nil"],
         }));
-        let edited = |key: &str, new: &str| with_first_value(&own, &read, key, new);
+        let edited = |key: &str, new: &str| with_first_value(&own, &read, &read, key, new).unwrap();
         assert_eq!(
             edited("nozzle_temperature", "225"),
             Some(json!(["230", "225"]))
+        );
+        // The specs form shows the file's own first value.
+        let typed = |own: &FilamentProfile, key: &str, new: &str| {
+            with_first_value(own, &read, own, key, new).unwrap()
+        };
+        assert_eq!(
+            typed(&own, "nozzle_temperature", "235"),
+            Some(json!(["235", "220"]))
         );
         // The other variant keeps taking its parent's value.
         assert_eq!(
@@ -928,36 +962,48 @@ mod tests {
             "nozzle_temperature": ["220", "220"],
         }));
         assert_eq!(
-            with_first_value(&same, &same, "nozzle_temperature", "225"),
+            with_first_value(&same, &same, &same, "nozzle_temperature", "225").unwrap(),
             Some(json!(["225", "225"]))
         );
         // Its parent can't be read: two "nil" say nothing about being equal.
         assert_eq!(
-            with_first_value(&own, &own, "filament_flow_ratio", "0.97"),
+            with_first_value(&own, &own, &own, "filament_flow_ratio", "0.97").unwrap(),
             Some(json!(["0.97", "nil"]))
         );
         let retraction = preset(json!({"filament_retraction_length": ["nil", "nil"]}));
         assert_eq!(
-            with_first_value(
-                &retraction,
-                &retraction,
-                "filament_retraction_length",
-                "0.8"
-            ),
+            typed(&retraction, "filament_retraction_length", "0.8"),
             Some(json!(["0.8", "0.8"]))
         );
+
+        // The file lists only the other variant: the form changes that one,
+        // and advice about the first has no place to go.
+        let only = preset(json!({
+            "filament_extruder_variant": ["High Flow"],
+            "nozzle_temperature": ["260"],
+        }));
+        assert_eq!(
+            typed(&only, "nozzle_temperature", "225"),
+            Some(json!(["225"]))
+        );
+        let refused = with_first_value(&only, &read, &read, "nozzle_temperature", "225");
+        assert!(refused.unwrap_err().contains("Standard nozzle"));
     }
 
     /// Each nozzle's value comes from the parent; the form shows a blank.
     #[test]
     fn a_typed_value_leaves_the_other_nozzles_inherited_one() {
-        let read = preset(json!({"filament_max_volumetric_speed": ["8", "20"]}));
+        let read = preset(json!({
+            "filament_extruder_variant": ["Standard", "High Flow"],
+            "filament_max_volumetric_speed": ["8", "20"],
+            "slow_down_min_speed": ["10", "15"],
+        }));
         for (own, saved) in [
             (
                 json!({"filament_max_volumetric_speed": ["nil", "nil"]}),
                 json!(["10", "nil"]),
             ),
-            (json!({}), json!(["10", "20"])),
+            (json!({}), json!(["10", "nil"])),
         ] {
             let mut profile = preset(own);
             let opened = extract_specs_from_profile(&profile);
@@ -966,6 +1012,12 @@ mod tests {
             assert!(apply_spec_edits(&mut profile, &read, &opened, &specs, None).unwrap());
             assert_eq!(profile.raw()["filament_max_volumetric_speed"], saved);
         }
+        // Bambu Studio drops a preset with "nil" here.
+        let none = preset(json!({}));
+        assert_eq!(
+            with_first_value(&none, &read, &none, "slow_down_min_speed", "12"),
+            Ok(Some(json!(["12", "15"])))
+        );
     }
 
     #[test]

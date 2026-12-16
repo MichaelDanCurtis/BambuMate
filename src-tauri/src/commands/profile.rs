@@ -734,7 +734,8 @@ pub(crate) fn keep_field_shape(
         serde_json::Value::Array(items) => items.iter().any(|i| i == "nil"),
         other => other == "nil",
     };
-    if holds_nil(&value) && !is_variant_key(key) && !current.is_some_and(holds_nil) {
+    let takes_nil = generator::may_be_nil(key) || FILAMENT_OVERRIDE_KEYS.contains(&key);
+    if holds_nil(&value) && !takes_nil && !current.is_some_and(holds_nil) {
         return Err(format!(
             "Bambu Studio doesn't allow \"nil\" for {key} and would drop the whole preset."
         ));
@@ -858,29 +859,43 @@ fn in_field_shape(
     };
     let whole = is_whole_number_key(key);
     // What may be saved; a value from before may be anything.
-    let is_whole = |p: &str| p.trim_end_matches('%').parse::<u16>().is_ok();
-    let is_usable = |p: &str| is_value(p) && (!whole || p == "nil" || is_whole(p));
-    // "nil" or nothing doesn't say what the field is for.
-    let holds_numbers = key != CURVE_KEY
-        && (whole
-            || old.iter().any(|v| is_number(v))
-            || (is_variant_key(key) && !VARIANT_TEXT_KEYS.contains(&key)));
+    // A list of plain numbers stays one.
+    let percent = !old.iter().any(|v| is_number(v) && !v.ends_with('%'));
+    let fan_speed = whole && key.contains("fan") && key.ends_with("_speed");
+    let usable = |p: &str| -> Option<String> {
+        let p = p.trim();
+        // The specs form reads a fan speed without its sign.
+        let p = p.strip_suffix('%').filter(|_| fan_speed).unwrap_or(p);
+        let fits = match whole {
+            true => p.parse::<u16>().is_ok(),
+            false => is_number(p) && (percent || !p.ends_with('%')),
+        };
+        (p == "nil" || fits).then(|| p.to_string())
+    };
+    // Whatever it holds now; "nil" or nothing doesn't say what it is for.
+    let is_number_key = whole || (is_variant_key(key) && !VARIANT_TEXT_KEYS.contains(&key));
+    let holds_numbers = key != CURVE_KEY && (is_number_key || old.iter().any(|v| is_number(v)));
     let text = match &new {
         serde_json::Value::String(text) => text,
         serde_json::Value::Array(items) => {
-            let fits = |v: &serde_json::Value| {
-                v.as_str()
-                    .is_some_and(|text| !holds_numbers || is_usable(text.trim()))
+            let values: Option<Vec<String>> = items
+                .iter()
+                .map(|v| match holds_numbers {
+                    true => usable(v.as_str()?),
+                    false => v.as_str().map(str::to_string),
+                })
+                .collect();
+            return match values {
+                Some(values) if !(holds_numbers && values.is_empty()) => Ok(values.into()),
+                _ => {
+                    let wanted = if whole {
+                        " It takes whole numbers."
+                    } else {
+                        ""
+                    };
+                    Err(format!("{key} can't hold {new}.{wanted}"))
+                }
             };
-            if (holds_numbers && items.is_empty()) || !items.iter().all(fits) {
-                let wanted = if whole {
-                    " It takes whole numbers."
-                } else {
-                    ""
-                };
-                return Err(format!("{key} can't hold {new}.{wanted}"));
-            }
-            return Ok(new);
         }
         _ => return Err(format!("{key} holds a list of values.")),
     };
@@ -899,7 +914,7 @@ fn in_field_shape(
             }
             _ => parts,
         }
-    } else if key == CURVE_KEY || !old.iter().all(|v| is_value(v)) {
+    } else if key == CURVE_KEY || !(is_number_key || old.iter().all(|v| is_value(v))) {
         text_values(text.trim(), &old)
     } else {
         if text.trim().is_empty() && !old.is_empty() {
@@ -920,14 +935,18 @@ fn in_field_shape(
                     "\"{text}\" could be one value or several. Write decimals with a point (0.98) and put a space after a comma between values."
                 ));
             }
-            if !parts.iter().all(|p| is_usable(p)) {
-                return Err(format!("{key} takes whole numbers, not \"{text}\"."));
-            }
-            if parts.len() == 1 {
-                vec![parts[0]; old.len().max(1)]
-            } else {
-                parts
-            }
+            let Some(values) = parts.iter().map(|p| usable(p)).collect::<Option<Vec<_>>>() else {
+                let wanted = if whole {
+                    "whole numbers"
+                } else {
+                    "plain numbers"
+                };
+                return Err(format!("{key} takes {wanted}, not \"{text}\"."));
+            };
+            return Ok(match values.as_slice() {
+                [one] => vec![one.clone(); old.len().max(1)].into(),
+                _ => values.into(),
+            });
         }
     };
     Ok(serde_json::Value::from(values))
@@ -1143,10 +1162,8 @@ pub fn save_profile_specs(
     let file_path = std::path::Path::new(&path);
     assert_in_user_filament_dir(file_path, true)?;
 
-    // Reading the parents takes a while, so the preset itself is read last.
-    let read = read_profile(file_path).map_err(|e| e.to_string())?;
-    let read = super::analyzer::as_read(&read);
-    let mut profile = read_profile(file_path).map_err(|e| e.to_string())?;
+    let (mut profile, read) =
+        super::analyzer::load_as_read(file_path).map_err(|e| e.to_string())?;
 
     // The preset is bound to a printer and nozzle: edited specs describe the
     // filament and can easily ask a small nozzle for a flow it can't deliver.
@@ -1761,7 +1778,11 @@ mod tests {
             edit("filament_retraction_length", inherited, "nil"),
             json!(["nil", "nil"])
         );
-        assert_eq!(edit("fan_max_speed", json!(["80"]), "90%"), json!(["90%"]));
+        assert_eq!(edit("fan_max_speed", json!(["80"]), "90%"), json!(["90"]));
+        assert_eq!(
+            edit("overhang_fan_threshold", json!(["50%"]), "75%"),
+            json!(["75%"])
+        );
         assert_eq!(
             edit("nozzle_temperature", json!(["220"]), "220, 225"),
             json!(["220", "225"])
@@ -1948,17 +1969,31 @@ mod tests {
             json!("220.5"),
             json!("215, 220.5"),
             json!(["nil", "220.5"]),
+            json!("225%"),
         ] {
             let got = keep_field_shape("nozzle_temperature", Some(&temps), bad.clone());
             assert!(got.is_err(), "{bad}");
         }
-        // A decimal from before doesn't let another one in.
-        let old = json!(["220.5"]);
-        let key = "textured_plate_temp_initial_layer";
-        assert!(keep_field_shape(key, Some(&old), json!("60.5")).is_err());
         assert_eq!(
-            keep_field_shape(key, Some(&old), json!("60")),
-            Ok(json!(["60"]))
+            keep_field_shape("nozzle_temperature", Some(&temps), json!([" 225 ", "230"])),
+            Ok(json!(["225", "230"]))
+        );
+        // A bad value from before can be repaired, and lets no other one in.
+        let key = "textured_plate_temp_initial_layer";
+        for old in [json!(["220.5"]), json!(["hot"])] {
+            assert!(keep_field_shape(key, Some(&old), json!("60.5")).is_err());
+            assert_eq!(
+                keep_field_shape(key, Some(&old), json!("60")),
+                Ok(json!(["60"]))
+            );
+        }
+        let min_speed = keep_field_shape("slow_down_min_speed", None, json!(["12", "nil"]));
+        assert!(min_speed.is_err());
+        assert!(keep_field_shape("filament_density", Some(&fan), json!("1.2%")).is_err());
+        let unset = json!(["nil", "nil"]);
+        assert_eq!(
+            keep_field_shape("filament_retract_before_wipe", Some(&unset), json!("70%")),
+            Ok(json!(["70%", "70%"]))
         );
         let speed = json!(["20"]);
         assert_eq!(

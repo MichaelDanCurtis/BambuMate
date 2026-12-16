@@ -282,13 +282,7 @@ pub async fn apply_recommendations(
     // 4. Load current profile
     let path = profile_path.to_path_buf();
     let (mut modified, read) = tokio::task::spawn_blocking(move || {
-        let load = || {
-            crate::profile::reader::read_profile(&path)
-                .map_err(|e| format!("Failed to read profile: {}", e))
-        };
-        // Reading the parents takes a while, so the preset itself is read last.
-        let read = as_read(&load()?);
-        Ok::<_, String>((load()?, read))
+        load_as_read(&path).map_err(|e| format!("Failed to read profile: {}", e))
     })
     .await
     .map_err(|e| format!("preset join error: {}", e))??;
@@ -299,7 +293,7 @@ pub async fn apply_recommendations(
         &read,
         &analysis.recommendations,
         &request.selected_parameters,
-    );
+    )?;
 
     // 6. Write modified profile atomically and mark it for upload
     let outcome = crate::profile::sync::write_profile_edit(&modified, profile_path)
@@ -433,7 +427,7 @@ fn own_fields(profile: &FilamentProfile) -> FilamentProfile {
 /// The preset as Bambu Studio reads it: what its file leaves out, or sets to
 /// "nil", comes from its parent. When the parents can't be read, the file
 /// alone, so a value it lacks is unknown.
-pub(crate) fn as_read(profile: &FilamentProfile) -> FilamentProfile {
+fn as_read(profile: &FilamentProfile) -> FilamentProfile {
     if profile
         .inherits()
         .is_none_or(|parent| parent.trim().is_empty())
@@ -453,6 +447,24 @@ pub(crate) fn as_read(profile: &FilamentProfile) -> FilamentProfile {
             tracing::warn!("reading the preset without its parents: {e}");
             own_fields(profile)
         }
+    }
+}
+
+/// The preset at `path`, and the same preset as Bambu Studio reads it.
+/// Reading the parents takes a while: if the preset changes meanwhile, it
+/// starts again, so that both are the same version.
+pub(crate) fn load_as_read(path: &Path) -> anyhow::Result<(FilamentProfile, FilamentProfile)> {
+    let mut profile = crate::profile::reader::read_profile(path)?;
+    let mut tries = 0;
+    loop {
+        let read = as_read(&profile);
+        let now = crate::profile::reader::read_profile(path)?;
+        if now.raw() == profile.raw() {
+            return Ok((profile, read));
+        }
+        tries += 1;
+        anyhow::ensure!(tries < 5, "the preset keeps changing; try again");
+        profile = now;
     }
 }
 
@@ -477,7 +489,7 @@ fn apply_selected(
     read: &FilamentProfile,
     recommendations: &[RecommendationDisplay],
     selected: &[String],
-) -> Vec<AppliedChange> {
+) -> Result<Vec<AppliedChange>, String> {
     let step = |rec: &RecommendationDisplay| (rec.recommended_value - rec.current_value).abs();
     let mut chosen: Vec<&RecommendationDisplay> = Vec::new();
     for rec in recommendations {
@@ -498,7 +510,7 @@ fn apply_selected(
     let mut changes: Vec<AppliedChange> = Vec::new();
     for rec in chosen {
         let new = format_value_for_profile(rec.recommended_value, &rec.parameter);
-        let value = with_first_value(profile, read, &rec.parameter, &new)
+        let value = with_first_value(profile, read, read, &rec.parameter, &new)?
             .unwrap_or_else(|| serde_json::json!([new]));
         profile.raw_mut().insert(rec.parameter.clone(), value);
         changes.push(AppliedChange {
@@ -507,7 +519,7 @@ fn apply_selected(
             new_value: rec.recommended_value,
         });
     }
-    changes
+    Ok(changes)
 }
 
 /// Extract relevant parameter values from a profile.
@@ -736,7 +748,7 @@ mod tests {
             "the printer's own value isn't known"
         );
 
-        // The high-flow value stays, and nothing else is written.
+        // The high-flow value stays the parent's, and nothing else is written.
         let recs = [
             advice("nozzle_temperature", 245.0, 243.0),
             advice("nozzle_temperature", 245.0, 242.0),
@@ -746,9 +758,10 @@ mod tests {
             },
             advice("fan_max_speed", 80.0, 90.0),
         ];
-        let changes = apply_selected(&mut mine, &read, &recs, &["nozzle_temperature".into()]);
+        let changes =
+            apply_selected(&mut mine, &read, &recs, &["nozzle_temperature".into()]).unwrap();
         assert_eq!(changes.len(), 1, "one change per setting");
-        assert_eq!(mine.raw()["nozzle_temperature"], json!(["242", "255"]));
+        assert_eq!(mine.raw()["nozzle_temperature"], json!(["242", "nil"]));
         assert!(mine.raw().get("fan_max_speed").is_none());
 
         let orphan = preset(json!({"name": "Orphan", "inherits": "Gone"}));
