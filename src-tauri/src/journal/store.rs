@@ -7,7 +7,6 @@
 //! logged here and never returned.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use chrono::{DateTime, Datelike, TimeZone};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -324,7 +323,7 @@ impl JournalStore {
             std::fs::create_dir_all(parent).map_err(read_err)?;
         }
         let mut conn = Connection::open(&paths.db).map_err(read_err)?;
-        conn.busy_timeout(Duration::from_secs(2))
+        conn.busy_timeout(crate::DB_BUSY_TIMEOUT)
             .map_err(read_err)?;
         conn.pragma_update(None, "foreign_keys", true)
             .map_err(read_err)?;

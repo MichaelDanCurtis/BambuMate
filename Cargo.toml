@@ -18,3 +18,13 @@ base64 = "0.22"
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
+
+# The interface as shipped, a wasm file the app loads when it starts. Built
+# without these, or in debug, it is many times larger. Size is what matters
+# here: "z" was the smallest of the levels measured ("s" +30 %, 3 more than
+# double), and the page has no hot loops for speed to pay off in.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
