@@ -668,14 +668,15 @@ impl PrinterService {
     /// Connects again now, after a test showed that the printer answers the
     /// saved settings: a client that couldn't reach it waits up to a minute
     /// between tries, and one it refused has stopped. Does nothing while
-    /// connected, or if `params` isn't what the service connects with.
-    pub fn reconnect(&self, params: ClientParams) {
+    /// connected, or if `config` and `params` aren't what the service connects
+    /// with.
+    pub fn reconnect(&self, config: &PrinterConfig, params: ClientParams) {
+        let key = ConnKey::new(config, &params);
         // Checked and changed under one lock: a Save or Remove at the same
         // moment must not be undone.
         let generation = {
             let mut live = self.inner.live.lock().unwrap();
-            let key = live.config.as_ref().map(|c| ConnKey::new(c, &params));
-            if key.is_none() || live.key != key || live.connection == ConnectionState::Connected {
+            if live.key.as_ref() != Some(&key) || live.connection == ConnectionState::Connected {
                 return;
             }
             live.generation += 1;
@@ -1019,7 +1020,7 @@ impl PrinterService {
         preset_path: Option<&str>,
     ) -> Result<PrinterView, String> {
         check_slot(ams_id, tray_id)?;
-        let (serial, generation) = self.current()?;
+        let serial = self.current_serial()?;
         self.history()?.assign_slot(
             &serial,
             ams_id,
@@ -1028,15 +1029,15 @@ impl PrinterService {
             filament_id,
             preset_path,
         )?;
-        self.reload_assignments(&serial, generation);
+        self.reload_assignments(&serial);
         Ok(self.view())
     }
 
     pub fn clear_slot(&self, ams_id: u32, tray_id: u32) -> Result<PrinterView, String> {
         check_slot(ams_id, tray_id)?;
-        let (serial, generation) = self.current()?;
+        let serial = self.current_serial()?;
         self.history()?.clear_slot(&serial, ams_id, tray_id)?;
-        self.reload_assignments(&serial, generation);
+        self.reload_assignments(&serial);
         Ok(self.view())
     }
 
@@ -1054,16 +1055,16 @@ impl PrinterService {
         &self,
         resolve: &mut dyn FnMut(&SlotAssignment) -> Option<String>,
     ) {
-        let Ok((serial, generation)) = self.current() else {
+        let Ok(serial) = self.current_serial() else {
             return;
         };
-        let mut assignments = self.load_assignments(&serial);
         let missing = |a: &SlotAssignment| {
             a.filament_id
                 .as_deref()
                 .is_none_or(|id| id.trim().is_empty())
         };
-        for a in assignments.iter_mut().filter(|a| missing(a)) {
+        let assignments = self.load_assignments(&serial);
+        for a in assignments.iter().filter(|a| missing(a)) {
             let Some(id) = resolve(a).filter(|id| !id.trim().is_empty()) else {
                 continue;
             };
@@ -1073,16 +1074,16 @@ impl PrinterService {
             if let Err(e) = saved {
                 tracing::warn!("could not save a resolved filament id: {e}");
             }
-            a.filament_id = Some(id);
         }
-        self.apply_assignments(generation, assignments);
+        // Read again: looking an id up can take seconds, in which another
+        // slot may have been assigned.
+        self.reload_assignments(&serial);
     }
 
-    /// The configured printer's serial and the connection generation.
-    fn current(&self) -> Result<(String, u64), String> {
+    /// The configured printer's serial.
+    fn current_serial(&self) -> Result<String, String> {
         let live = self.inner.live.lock().unwrap();
-        let serial = live_serial(&live).ok_or("No printer configured")?;
-        Ok((serial, live.generation))
+        Ok(live_serial(&live).ok_or("No printer configured")?)
     }
 
     fn history(&self) -> Result<RefinementHistory, String> {
@@ -1104,18 +1105,15 @@ impl PrinterService {
         }
     }
 
-    /// Re-reads `serial`'s assignments. They are dropped if the printer was
-    /// restarted or replaced (`generation` changed) while they were read.
-    fn reload_assignments(&self, serial: &str, generation: u64) {
+    /// Re-reads `serial`'s assignments. They are dropped if that printer was
+    /// replaced or removed while they were read; a reconnect changes nothing
+    /// about them.
+    fn reload_assignments(&self, serial: &str) {
         let assignments = self.load_assignments(serial);
-        self.apply_assignments(generation, assignments);
-    }
-
-    fn apply_assignments(&self, generation: u64, assignments: Vec<SlotAssignment>) {
         let cloud_sync = cloud_sync_map(&assignments);
         {
             let mut live = self.inner.live.lock().unwrap();
-            if live.generation != generation {
+            if live_serial(&live).as_deref() != Some(serial) {
                 return;
             }
             live.assignments = assignments;
@@ -2265,15 +2263,16 @@ mod tests {
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(svc.connection(), ConnectionState::AuthFailed);
 
-        // A test that got through with the same settings starts it again;
-        // one with other settings, or while connected, changes nothing.
+        // A test that got through with the same settings starts it again; one
+        // with another code or pin, or while connected, changes nothing.
         let mut other = params.clone();
         other.access_code = "87654321".into();
-        svc.reconnect(other);
+        svc.reconnect(&config_for(serial), other);
+        svc.reconnect(&pinned(serial, "AA:00"), params.clone());
         assert_eq!(svc.connection(), ConnectionState::AuthFailed);
-        svc.reconnect(params.clone());
+        svc.reconnect(&config_for(serial), params.clone());
         wait_for(|| svc.connection() == ConnectionState::Connected).await;
-        svc.reconnect(params.clone());
+        svc.reconnect(&config_for(serial), params.clone());
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
 
@@ -2292,7 +2291,7 @@ mod tests {
 
         // Once the printer is removed, a test that ends late starts nothing.
         svc.stop();
-        svc.reconnect(params);
+        svc.reconnect(&config_for(serial), params);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(svc.connection(), ConnectionState::Disconnected);
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -2325,6 +2324,113 @@ mod tests {
         // Saved: a plain refresh keeps it.
         svc.refresh_assignments();
         assert_eq!(b2(&svc.view()), SlotStatus::Matches);
+    }
+
+    /// Looking a preset's id up can take seconds. A reconnect or another
+    /// assignment meanwhile must not be lost from what the page shows.
+    #[tokio::test]
+    async fn a_slow_refresh_keeps_what_happened_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        svc.configure_for_test(config());
+        svc.assign_slot(1, 1, "Mine", None, Some("/u/Mine.json"))
+            .unwrap();
+        let other = svc.clone();
+        svc.refresh_assignments_with(&mut |_| {
+            other
+                .assign_slot(0, 2, "Acme PETG", Some("P0000001"), None)
+                .unwrap();
+            other.inner.live.lock().unwrap().generation += 1;
+            Some("P4d6ae04".into())
+        });
+        let live = svc.inner.live.lock().unwrap();
+        let mut ids: Vec<_> = live
+            .assignments
+            .iter()
+            .map(|a| (a.preset_name.as_str(), a.filament_id.as_deref()))
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            [("Acme PETG", Some("P0000001")), ("Mine", Some("P4d6ae04"))]
+        );
+    }
+
+    /// A test connection ends at any moment, also while the printer is being
+    /// removed or replaced: what the user did wins.
+    #[tokio::test]
+    async fn a_reconnect_never_undoes_a_remove_or_save_at_the_same_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner: Runner =
+            Arc::new(|_params, events, _timing| Box::pin(async move { events.closed().await }));
+        let timing = Timing {
+            backoff_min: Duration::from_millis(20),
+            backoff_max: Duration::from_millis(40),
+            pushall_interval: Duration::from_secs(300),
+        };
+        let svc = PrinterService::with_runner(
+            Arc::new(Recorder::default()),
+            Some(dir.path().join("history.db")),
+            dir.path().to_path_buf(),
+            "http://127.0.0.1:9/query.php",
+            timing,
+            runner,
+        );
+        let ca = TestCa::new("Test Printer CA");
+        let params = |serial: &str| {
+            let rejection = RejectionSlot::default();
+            let verifier =
+                PrinterCertVerifier::with_trust(&ca.pem, &[], serial, None, rejection.clone())
+                    .unwrap();
+            ClientParams {
+                host: "127.0.0.1".into(),
+                port: 1,
+                serial: serial.into(),
+                access_code: "12345678".into(),
+                tls: client_config(Arc::new(verifier)).unwrap(),
+                rejection,
+            }
+        };
+        let (old, new) = ("0948SV000000018", "0948SV000000019");
+        for round in 0..60 {
+            svc.start_with(config_for(old), params(old));
+            let replace = round % 2 == 0;
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let user = {
+                let (svc, start, params) = (svc.clone(), start.clone(), params(new));
+                let runtime = tokio::runtime::Handle::current();
+                std::thread::spawn(move || {
+                    let _runtime = runtime.enter();
+                    start.wait();
+                    if replace {
+                        svc.start_with(config_for(new), params);
+                    } else {
+                        svc.stop();
+                    }
+                })
+            };
+            let test = {
+                let (svc, start, params) = (svc.clone(), start.clone(), params(old));
+                let runtime = tokio::runtime::Handle::current();
+                std::thread::spawn(move || {
+                    let _runtime = runtime.enter();
+                    start.wait();
+                    svc.reconnect(&config_for(old), params);
+                })
+            };
+            user.join().unwrap();
+            test.join().unwrap();
+            let serial = svc
+                .inner
+                .live
+                .lock()
+                .unwrap()
+                .config
+                .clone()
+                .map(|c| c.serial);
+            assert_eq!(serial.as_deref(), replace.then_some(new), "round {round}");
+        }
+        svc.stop();
     }
 
     #[tokio::test]
@@ -2380,12 +2486,12 @@ mod tests {
     async fn assignments_read_for_a_replaced_printer_are_not_kept() {
         let dir = tempfile::tempdir().unwrap();
         let (svc, _rec) = service(&dir);
-        let old = svc.configure_for_test(config());
+        svc.configure_for_test(config());
         svc.assign_slot(0, 0, "Acme PLA", Some("P4d6ae04"), None)
             .unwrap();
         svc.configure_for_test(config_for("0948SV000000099"));
         // A reload that started before the switch finishes after it.
-        svc.reload_assignments(SERIAL, old);
+        svc.reload_assignments(SERIAL);
         assert!(svc.inner.live.lock().unwrap().assignments.is_empty());
     }
 

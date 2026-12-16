@@ -125,7 +125,6 @@ pub async fn printer_test_connection(
     {
         return Ok(outcome);
     }
-    let is_saved_one = service.runs(&config, access_code.as_deref());
     let live = service.live_connection();
     let (config, code) = blocking(move || {
         let saved = settings::load_config(&app);
@@ -140,8 +139,8 @@ pub async fn printer_test_connection(
         service.keep_tested_report(&config.serial, report)
     })
     .await;
-    if is_saved_one && outcome.connection == ConnectionState::Connected {
-        service.reconnect(params);
+    if outcome.connection == ConnectionState::Connected {
+        service.reconnect(&config, params);
     }
     Ok(outcome)
 }
