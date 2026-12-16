@@ -103,6 +103,20 @@ impl FilamentCache {
         Ok(())
     }
 
+    /// Like `put`, but leaves an answer already kept for the query that is at
+    /// least as good.
+    pub fn put_if_better(
+        &self,
+        query: &str,
+        specs: &FilamentSpecs,
+        ttl_days: i64,
+    ) -> Result<(), String> {
+        match self.get(query) {
+            Ok(Some(kept)) if kept.extraction_confidence >= specs.extraction_confidence => Ok(()),
+            _ => self.put(query, specs, ttl_days),
+        }
+    }
+
     /// Delete all expired entries from the cache.
     /// Returns the number of deleted rows.
     pub fn clear_expired(&self) -> Result<usize, String> {
@@ -362,5 +376,25 @@ mod tests {
         assert_eq!(normalize_query("UPPER"), "upper");
         assert_eq!(normalize_query("  spaces  "), "spaces");
         assert_eq!(normalize_query("Polymaker  PLA   Pro"), "polymaker pla pro");
+    }
+
+    #[test]
+    fn a_weaker_answer_does_not_replace_a_better_one() {
+        let dir = TempDir::new().unwrap();
+        let cache = FilamentCache::new(&dir.path().join("cache.db")).unwrap();
+        let answer = |name: &str, confidence: f32| {
+            let mut specs = make_test_specs(name);
+            specs.extraction_confidence = confidence;
+            specs
+        };
+        cache.put("PLA", &answer("Page", 0.6), 30).unwrap();
+        cache
+            .put_if_better("pla", &answer("Guess", 0.3), 30)
+            .unwrap();
+        assert_eq!(cache.get("PLA").unwrap().unwrap().serial, "Page");
+        cache
+            .put_if_better("pla", &answer("Guess", 0.65), 30)
+            .unwrap();
+        assert_eq!(cache.get("PLA").unwrap().unwrap().serial, "Guess");
     }
 }

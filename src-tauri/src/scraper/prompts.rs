@@ -269,7 +269,7 @@ fn page_for_prompt(html: &str) -> String {
     let data = structured_data(html);
     let text = super::http_client::ScraperHttpClient::html_to_text(html);
     let text = crate::str_utils::safe_prefix(&text, PAGE_LIMIT - data.len());
-    if text.trim().len() < MIN_PAGE_TEXT && !data.contains('{') {
+    if text.trim().len() < MIN_PAGE_TEXT {
         let shown = format!("{data}\n{}", text.trim());
         let start = crate::str_utils::safe_prefix(html, PAGE_LIMIT - shown.len());
         format!("PAGE TEXT:\n{shown}\n\nSTART OF THE PAGE'S HTML:\n{start}")
@@ -873,8 +873,9 @@ mod tests {
             "<html><head><title>PolyTerra</title>\
              <meta name=\"description\" content=\"Prints at 205\u{b0}C\"><script>{}</script>\
              <script type=\"application/ld+json\">{{\"name\":\"PolyTerra\"}}</script></head>\
-             <body><p>Nozzle 190-230\u{b0}C</p></body></html>",
-            "var x = 1;".repeat(20_000)
+             <body><p>Nozzle 190-230\u{b0}C</p><p>{}</p></body></html>",
+            "var x = 1;".repeat(20_000),
+            "Shop text. ".repeat(60)
         );
         assert!(all_text_was_sent(&html));
         let prompt = build_html_extraction_prompt("PolyTerra PLA", &html);
@@ -891,6 +892,14 @@ mod tests {
         );
         let prompt = page_for_prompt(&scripted);
         assert!(prompt.contains("temp:210") && prompt.contains("Bed 60"));
+        // Also when it describes itself: that may be just the shop's name.
+        let described = scripted.replace(
+            "</head>",
+            "<script type=\"application/ld+json\">{\"@type\":\"Organization\"}</script></head>",
+        );
+        let prompt = page_for_prompt(&described);
+        assert!(prompt.contains("Organization") && prompt.contains("temp:210"));
+        assert!(prompt.len() <= PAGE_LIMIT + 100);
         assert!(all_text_was_sent(&scripted));
         assert!(prompt.len() <= PAGE_LIMIT + 100);
 

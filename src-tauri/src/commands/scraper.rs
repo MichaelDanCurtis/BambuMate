@@ -409,7 +409,8 @@ pub async fn generate_specs_from_ai(
     let store_specs = specs.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if let Ok(cache) = crate::scraper::cache::FilamentCache::new(&db_path) {
-            let _ = cache.put(&store_key, &store_specs, 30);
+            // A guess must not replace a better page result under the same name.
+            let _ = cache.put_if_better(&store_key, &store_specs, 30);
         }
     })
     .await;

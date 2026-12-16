@@ -6,7 +6,7 @@
 //! Fallback chain if the filter is empty:
 //! 1. tier >= 4, non-preview
 //! 2. tier >= 3, non-preview
-//! 3. any visible (allow previews)
+//! 3. any visible but unsuitable ones (allow previews)
 //!
 //! Within the winning cohort, we group by release month and pick the cheapest
 //! by `input_cost + 3 * output_cost` (output-weighted since BambuMate generates
@@ -118,7 +118,7 @@ fn month(d: NaiveDate) -> u32 {
 
 /// Pick the recommended model id from a vision-filtered candidate list.
 ///
-/// Returns `None` when the candidate list is empty.
+/// Returns `None` when no candidate is suitable.
 pub fn pick_recommended(candidates: &[CatalogEntry]) -> Option<String> {
     if candidates.is_empty() {
         return None;
@@ -128,7 +128,7 @@ pub fn pick_recommended(candidates: &[CatalogEntry]) -> Option<String> {
     let stages: [StageFn; 3] = [
         |e| e.quality_tier >= MIN_QUALITY_TIER && !e.is_preview,
         |e| e.quality_tier >= 3 && !e.is_preview,
-        |_| true,
+        |e| e.quality_tier > UNSUITABLE_TIER,
     ];
 
     for stage in stages {
@@ -218,6 +218,24 @@ mod tests {
         assert_eq!(
             pick_recommended(&candidates),
             Some("t5-preview".to_string())
+        );
+    }
+
+    #[test]
+    fn never_recommends_a_model_for_making_pictures() {
+        let unsuitable = make(
+            "pictures",
+            UNSUITABLE_TIER,
+            false,
+            Some("2026-05-01"),
+            1.0,
+            1.0,
+        );
+        assert_eq!(pick_recommended(std::slice::from_ref(&unsuitable)), None);
+        let small = make("small", 2, true, None, 5.0, 5.0);
+        assert_eq!(
+            pick_recommended(&[unsuitable, small]),
+            Some("small".to_string())
         );
     }
 
