@@ -14,6 +14,20 @@ pub mod tools;
 pub mod types;
 pub mod validate;
 
+/// Kills an agent process and what it started. Doesn't wait for it to exit.
+fn kill_tree(child: &mut tokio::process::Child) {
+    // On Windows the CLIs are .cmd shims over node: killing the shim alone
+    // leaves node running, so take the whole tree down.
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let _ = crate::process_command::new_command("taskkill")
+            .args(["/T", "/F", "/PID"])
+            .arg(pid.to_string())
+            .output();
+    }
+    let _ = child.start_kill();
+}
+
 /// Sent as Codex `developerInstructions` and Claude `--append-system-prompt`.
 pub const AGENT_INSTRUCTIONS: &str = "\
 You are the BambuMate agent, embedded in a desktop app that manages Bambu Studio \
@@ -47,6 +61,24 @@ you cannot fix, say so plainly instead of improvising a workaround.";
 #[cfg(test)]
 mod tests {
     use super::AGENT_INSTRUCTIONS;
+
+    /// `sleep 60` exits on its own only long after this gives up.
+    #[cfg(unix)]
+    pub(crate) async fn assert_dies(pid: u32) {
+        for _ in 0..500 {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if !alive {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("process {pid} outlived the app");
+    }
 
     #[test]
     fn instructions_keep_the_agent_off_preset_info_files() {

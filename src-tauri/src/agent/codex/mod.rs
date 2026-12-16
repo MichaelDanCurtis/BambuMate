@@ -143,7 +143,7 @@ impl Shared {
 
 struct Live {
     rpc: Arc<RpcConnection>,
-    _child: Option<tokio::process::Child>,
+    child: Option<tokio::process::Child>,
 }
 
 pub struct CodexBackend {
@@ -273,7 +273,7 @@ impl CodexBackend {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *live = Some(Live {
             rpc: rpc.clone(),
-            _child: spawned.child,
+            child: spawned.child,
         });
         Ok((rpc, generation))
     }
@@ -867,6 +867,14 @@ impl AgentBackend for CodexBackend {
         let removed = self.shared.sessions.lock().unwrap().remove(session_id);
         if let Some(s) = removed {
             s.opts.registry.cancel_calls();
+        }
+    }
+
+    async fn shutdown(&self) {
+        if let Some(mut live) = self.live.lock().await.take() {
+            if let Some(c) = live.child.as_mut() {
+                super::kill_tree(c);
+            }
         }
     }
 }

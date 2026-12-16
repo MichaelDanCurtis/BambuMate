@@ -395,18 +395,7 @@ impl ClaudeBackend {
             });
         }
         if let Some(c) = p.child.as_mut() {
-            // On Windows `claude` is a .cmd shim over node: killing the shim
-            // alone leaves node running, so take the whole tree down.
-            #[cfg(windows)]
-            {
-                if let Some(pid) = c.id() {
-                    let _ = crate::process_command::new_command("taskkill")
-                        .args(["/T", "/F", "/PID"])
-                        .arg(pid.to_string())
-                        .output();
-                }
-            }
-            let _ = c.start_kill();
+            super::kill_tree(c);
         }
         p.files.lock().unwrap().take();
         // A write blocked on a dead pipe holds this lock; the kill above
@@ -644,6 +633,21 @@ impl AgentBackend for ClaudeBackend {
             self.stop_proc(session_id, s.proc.take()).await;
         }
     }
+
+    async fn shutdown(&self) {
+        for s in self.sessions.lock().await.values_mut() {
+            let Some(mut p) = s.proc.take() else {
+                continue;
+            };
+            p.detached.store(true, Ordering::SeqCst);
+            if let Some(c) = p.child.as_mut() {
+                super::kill_tree(c);
+            }
+            // Holds the key to BambuMate's tools; nothing else deletes it
+            // once the app is gone.
+            p.files.lock().unwrap().take();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -877,6 +881,28 @@ mod tests {
 
         r.backend.end_session("s1").await;
         assert!(!mcp.exists() && !prompt.exists(), "launch files removed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quitting_kills_the_process_and_removes_its_launch_files() {
+        let (mut p, mut cli) = fake_cli();
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        p.child = Some(child);
+        let r = rig(Some("k"), vec![p]);
+        r.backend.start_session("s1", r.opts.clone()).await.unwrap();
+        r.backend.send("s1", 1, text("hi")).await.unwrap();
+        cli.read_user().await;
+        let mcp = arg_after(&r.spawner.launches.lock().unwrap()[0], "--mcp-config");
+
+        r.backend.shutdown().await;
+
+        assert!(!mcp.exists());
+        crate::agent::tests::assert_dies(pid).await;
     }
 
     #[tokio::test]

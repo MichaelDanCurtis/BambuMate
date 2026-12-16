@@ -910,7 +910,7 @@ mod tests {
             "diagnostics/checks.rs",
         ];
         // (file, raw calls allowed, why). Keep this narrow.
-        let raw_io_allowed: [(&str, usize, &str); 7] = [
+        let raw_io_allowed: [(&str, usize, &str); 8] = [
             // backup_profile copies into `.backups/`, and retire_profile
             // copies a retired preset's `.info` beside its backup there; the
             // conf backup copies BambuStudio.conf. None writes a preset.
@@ -921,6 +921,9 @@ mod tests {
             // only for snapshot files that are not parseable presets.
             // Presets are restored through `write_profile_restored`.
             ("agent/snapshot.rs", 1, "snapshot store"),
+            // `discard_leftovers` moves the app's own snapshot and upload
+            // folders, left by the last run, aside to delete them.
+            ("agent/service.rs", 1, "old snapshot store"),
             // Test-only (`#[cfg(test)]`) fake of the real host.
             ("agent/tools/fake_host.rs", 1, "test support"),
             // `write_configs` stages a slice job's flattened machine, process
