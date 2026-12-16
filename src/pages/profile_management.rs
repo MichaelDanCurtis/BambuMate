@@ -147,14 +147,14 @@ pub fn ProfileManagementPage() -> impl IntoView {
             }
         });
     };
-    // Shows what a save wrote, which is never older than what is shown. A
-    // redraw would undo an edit started since: the values are read again
-    // after it.
-    let show_saved = move |path: &str, detail| {
+    // Shows what a save wrote. A redraw would undo an edit started since, and
+    // a profile opened again since may hold something newer: then the values
+    // are read again, after the edit.
+    let show_saved = move |path: &str, opened: u32, detail| {
         if !still_open(path) {
             return;
         }
-        if editing.try_get_untracked().unwrap_or(true) {
+        if editing.try_get_untracked().unwrap_or(true) || !same_opening(opened) {
             missed_refresh.try_set(true);
         } else {
             set_selected_detail.set(Some(detail));
@@ -317,10 +317,11 @@ pub fn ProfileManagementPage() -> impl IntoView {
             format!("\"{}\"", val.replace('\\', "\\\\").replace('"', "\\\""))
         };
 
+        let opening = opening.get_value();
         spawn_local(async move {
             match commands::update_profile_field(&path, &field, &json_val).await {
                 Ok(detail) => {
-                    show_saved(&path, detail);
+                    show_saved(&path, opening, detail);
                     if field == "name" || field == "filament_type" {
                         load_profiles();
                     }
@@ -383,7 +384,7 @@ pub fn ProfileManagementPage() -> impl IntoView {
                         set_show_specs_editor.set(false);
                         set_editor_specs.set(None);
                     }
-                    show_saved(&path, detail);
+                    show_saved(&path, opening, detail);
                     set_action_success.set(Some("Profile specs saved".to_string()));
                     // Refresh list in case name changed
                     if let Ok(list) = commands::list_profiles().await {
@@ -579,6 +580,7 @@ pub fn ProfileManagementPage() -> impl IntoView {
                                                         <button
                                                             class="btn btn-secondary btn-edit-specs"
                                                             disabled=move || specs_loading.get()
+                                                                || (specs_saving.get() && show_specs_editor.get())
                                                             on:click=move |_| open_specs_editor()
                                                         >
                                                             {move || if specs_loading.get() { "Loading…" } else { "Edit specs" }}

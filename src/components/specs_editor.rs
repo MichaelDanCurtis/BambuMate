@@ -291,8 +291,8 @@ pub fn SpecsEditor(
     // A changed bed range carries over to the plates the form had filled from
     // it. A plate with a temperature of its own stays.
     let filled: StoredValue<Plates> = StoredValue::new(filled_plates(&specs));
+    let number = |t: ReadSignal<String>| t.get_untracked().trim().parse::<u16>().ok();
     let follow_bed_range = move || {
-        let number = |t: ReadSignal<String>| t.get_untracked().trim().parse::<u16>().ok();
         let range = plates_from_bed_range(number(bed_temp_min), number(bed_temp_max));
         let fields = [
             (hot_plate_temp, set_hot_plate_temp),
@@ -307,6 +307,19 @@ pub fn SpecsEditor(
                 set_plate.set(to.to_string());
             }
         }
+    };
+
+    // A plate the user types in is theirs, also when they go back to the
+    // value it had before leaving the field, which is no change to a browser.
+    let note_typed = move || {
+        let shown = [
+            hot_plate_temp,
+            eng_plate_temp,
+            cool_plate_temp,
+            textured_plate_temp,
+        ]
+        .map(number);
+        filled.try_update_value(|filled| move_filled(filled, shown, *filled));
     };
 
     // Why the form can't be used as it is.
@@ -602,7 +615,7 @@ pub fn SpecsEditor(
             // Temperature section
             <div class="specs-section">
                 <h4 class="specs-section-title">"Temperature"</h4>
-                <div class="spec-fields-grid" on:change=move |_| follow_bed_range()>
+                <div class="spec-fields-grid" on:input=move |_| note_typed() on:change=move |_| follow_bed_range()>
                     {spec_input("Nozzle Temp", "C", nozzle_temperature, set_nozzle_temperature,
                         "Main printing temperature. Usually near the top of the manufacturer's range. PLA: 200-220, PETG: 230-250, ABS: 240-260.")}
                     {spec_input("Nozzle Initial Layer", "C", nozzle_temperature_initial_layer, set_nozzle_temperature_initial_layer,

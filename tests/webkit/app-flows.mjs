@@ -903,6 +903,12 @@ async function driveApp(browserType, engine, baseUrl) {
       // Back and Reset: the plates follow again, unless the user sets one.
       await doneStep("Tune").click();
       await field("Cost").waitFor({ timeout: 5000 });
+      // Changed and changed back without leaving the field: still the user's.
+      await field("Hot Plate").focus();
+      for (const key of ["End", "Backspace", "Backspace", "7", "5", "Backspace", "Backspace", "8", "0"]) await page.keyboard.press(key);
+      await field("Bed Max").fill("85");
+      await field("Cost").click();
+      if ((await hot()) !== "80") throw new Error(`a plate typed back to 80 became ${await hot()}`);
       await page.click('.specs-editor button:has-text("Reset")');
       if ((await hot()) !== "60") throw new Error(`Reset left Hot Plate at ${await hot()}`);
       await field("Bed Max").fill("70");
@@ -1388,6 +1394,22 @@ async function driveApp(browserType, engine, baseUrl) {
       if ((await nozzle()) !== "247°") throw new Error(`the first opening's answer shows ${await nozzle()}`);
     });
 
+    // The same for a save: what is on disk by now is read again.
+    const lateSave = { __hold: "late-save", answer: changed("249") };
+    await withFixtures({ read_profile_command: changed("250"), update_profile_field: lateSave }, async () => {
+      const row = (n) => page.locator(".profile-list-item").nth(n).click();
+      await page.locator("table.profile-fields .field-value span").first().click();
+      const input = page.locator(".field-edit-input");
+      await input.fill("Other");
+      await input.press("Enter");
+      await row(1);
+      await row(0);
+      await shows("250°");
+      await page.evaluate(() => window.__release("late-save"));
+      await page.waitForTimeout(250);
+      if ((await nozzle()) !== "250°") throw new Error(`an earlier opening's save shows ${await nozzle()}`);
+    });
+
     // A form opened again isn't closed by the save of the one before.
     const slow = { __hold: "first-form", answer: changed("248") };
     await withFixtures({ save_profile_specs: slow }, async () => {
@@ -1399,6 +1421,7 @@ async function driveApp(browserType, engine, baseUrl) {
       await openForm();
       await cost.fill("31");
       await page.click('.specs-editor button:has-text("Save Changes")');
+      if (!(await page.locator(".btn-edit-specs").isDisabled())) throw new Error("the form can be opened again while it saves");
       await page.locator(".profile-list-item").nth(1).click();
       await page.locator(".profile-list-item").nth(0).click();
       await openForm();
