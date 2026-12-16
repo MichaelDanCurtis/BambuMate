@@ -104,8 +104,14 @@ pub fn backup_profile(profile_path: &Path) -> Result<PathBuf> {
         .join(".backups");
     std::fs::create_dir_all(&backup_dir)?;
 
-    let backup_name = format!("{}_{}.json", stem, timestamp);
-    let backup_path = backup_dir.join(backup_name);
+    // Two backups can be made within a second; neither replaces the other.
+    // The later one sorts last, which is how the newest is found.
+    let mut backup_path = backup_dir.join(format!("{stem}_{timestamp}.json"));
+    let mut n = 1;
+    while backup_path.exists() {
+        n += 1;
+        backup_path = backup_dir.join(format!("{stem}_{timestamp}_{n:02}.json"));
+    }
 
     std::fs::copy(profile_path, &backup_path)?;
 
@@ -371,6 +377,23 @@ mod tests {
         let original = std::fs::read_to_string(&profile_path).unwrap();
         let backup = std::fs::read_to_string(&backup_path).unwrap();
         assert_eq!(original, backup);
+    }
+
+    #[test]
+    fn backups_made_at_the_same_moment_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Preset.json");
+        let mut made = Vec::new();
+        for text in ["one", "two", "three"] {
+            std::fs::write(&path, text).unwrap();
+            made.push(backup_profile(&path).unwrap());
+        }
+        let kept: Vec<_> = made
+            .iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        assert_eq!(kept, ["one", "two", "three"]);
+        assert!(made.is_sorted(), "{made:?}");
     }
 
     #[test]

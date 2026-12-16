@@ -122,8 +122,15 @@ pub fn find_existing_filament_id(
 /// `value` as a preset holds it: up to four decimals, as in Bambu Studio's
 /// own flow ratio of 0.9555, and no trailing zeros.
 pub(crate) fn decimal(value: f32) -> String {
-    let text = format!("{value:.4}");
-    text.trim_end_matches('0').trim_end_matches('.').to_string()
+    let rounded = format!("{value:.4}");
+    let rounded = rounded.trim_end_matches('0').trim_end_matches('.');
+    // From 1024 up an f32 has no exact fourth decimal: 1234.56 is 1234.5601.
+    let shortest = value.to_string();
+    if shortest.len() < rounded.len() {
+        shortest
+    } else {
+        rounded.to_string()
+    }
 }
 
 /// The list to write when a field's value becomes `new`. A preset can hold
@@ -966,6 +973,8 @@ mod tests {
         assert_eq!(decimal(0.9555), "0.9555");
         assert_eq!(decimal(0.98 - 0.02), "0.96");
         assert_eq!(decimal(129.99), "129.99");
+        assert_eq!(decimal(1234.56), "1234.56");
+        assert_eq!(decimal(1200.0), "1200");
         let opened = extract_specs_from_profile(&preset(json!({"pressure_advance": ["0.0204"]})));
         let mut specs = opened.clone();
         specs.pressure_advance = Some(0.0201);

@@ -1050,9 +1050,9 @@ mod tests {
             .await
             .with_version_reply(GET_VERSION_H2D);
         let p = params(&ca, &broker, &serial, CODE, None);
-        // Closed when the test starts, open again before its grace ends.
+        // Closed when the test starts, open again long before its grace ends.
         let timing = Timing {
-            pushall_interval: Duration::from_millis(300),
+            pushall_interval: Duration::from_millis(50),
             ..fast()
         };
         assert!(PushallGate::new(&serial, timing.pushall_interval).try_take(Instant::now()));
