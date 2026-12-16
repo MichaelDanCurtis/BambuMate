@@ -235,6 +235,11 @@ const STRUCTURED_LIMIT: usize = 15_000;
 /// its HTML is sent as well.
 const MIN_PAGE_TEXT: usize = 500;
 
+/// A temperature as pages write it: "210 °C", "210℃" or "210 C".
+static TEMPERATURE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\d\s*(?:[°º˚℃℉]|deg|[cf]\b)").expect("valid regex")
+});
+
 /// Whether `html` is too long to send as it is, so `page_for_prompt` sends
 /// its text instead.
 fn page_is_sent_as_text(html: &str) -> bool {
@@ -269,9 +274,11 @@ fn page_for_prompt(html: &str) -> String {
     let data = structured_data(html);
     let text = super::http_client::ScraperHttpClient::html_to_text(html);
     let text = crate::str_utils::safe_prefix(&text, PAGE_LIMIT - data.len());
-    if text.trim().len() < MIN_PAGE_TEXT {
+    // A menu can be long while the specs are still in a script.
+    let has_specs = TEMPERATURE.is_match(text) || TEMPERATURE.is_match(&data);
+    if text.trim().len() < MIN_PAGE_TEXT || !has_specs {
         let shown = format!("{data}\n{}", text.trim());
-        let start = crate::str_utils::safe_prefix(html, PAGE_LIMIT - shown.len());
+        let start = crate::str_utils::safe_prefix(html, PAGE_LIMIT.saturating_sub(shown.len()));
         format!("PAGE TEXT:\n{shown}\n\nSTART OF THE PAGE'S HTML:\n{start}")
     } else if data.is_empty() {
         text.to_string()
@@ -902,6 +909,11 @@ mod tests {
         assert!(prompt.len() <= PAGE_LIMIT + 100);
         assert!(all_text_was_sent(&scripted));
         assert!(prompt.len() <= PAGE_LIMIT + 100);
+
+        // Also under a long menu.
+        let menu = format!("<p>{}</p></head>", "Shop all filaments. ".repeat(60));
+        let prompt = page_for_prompt(&scripted.replace("</head>", &menu));
+        assert!(prompt.contains("Shop all") && prompt.contains("temp:210"));
 
         // However much text a page has, the prompt stays bounded.
         let wordy = format!("<body><p>{}</p></body>", "wörds ".repeat(50_000));
