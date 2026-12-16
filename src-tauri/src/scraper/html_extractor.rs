@@ -128,6 +128,42 @@ pub fn extract(html: &str, filament_name: &str) -> FilamentSpecs {
 
 // ─── JSON-LD ────────────────────────────────────────────────────────────────
 
+/// The page's JSON-LD scripts, as written.
+pub(crate) fn json_ld_blocks(document: &Html) -> Vec<String> {
+    let Ok(script_sel) = Selector::parse("script[type='application/ld+json']") else {
+        return Vec::new();
+    };
+    document
+        .select(&script_sel)
+        .map(|el| el.text().collect::<String>().trim().to_string())
+        .filter(|json| !json.is_empty())
+        .collect()
+}
+
+/// The page's title and descriptions, which a visitor doesn't see in its text.
+pub(crate) fn head_lines(document: &Html) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut add = |line: String| {
+        let line = line.trim().to_string();
+        if !line.is_empty() && !lines.contains(&line) {
+            lines.push(line);
+        }
+    };
+    if let Ok(title) = Selector::parse("head title") {
+        document
+            .select(&title)
+            .for_each(|el| add(el.text().collect()));
+    }
+    let described = "meta[name='description'], meta[property='og:description']";
+    if let Ok(meta) = Selector::parse(described) {
+        document
+            .select(&meta)
+            .filter_map(|el| el.value().attr("content"))
+            .for_each(|content| add(content.to_string()));
+    }
+    lines
+}
+
 fn try_json_ld(document: &Html, specs: &mut FilamentSpecs, confidence: &mut f32) -> bool {
     let script_sel = match Selector::parse("script[type='application/ld+json']") {
         Ok(s) => s,
@@ -216,7 +252,7 @@ fn extract_from_json_ld_value(
                     specs.material = prop_value.to_string();
                 }
             } else if prop_name.contains("diameter") || prop_name.contains("diam") {
-                if let Ok(d) = prop_value.trim_end_matches("mm").trim().parse::<f32>() {
+                if let Some(d) = parse_diameter(prop_value) {
                     specs.diameter_mm = Some(d);
                 }
             } else if prop_name.contains("densit") {
@@ -292,6 +328,14 @@ fn try_definition_lists(document: &Html, specs: &mut FilamentSpecs, confidence: 
 
 // ─── Shared label→field mapping ─────────────────────────────────────────────
 
+/// A filament diameter in mm. Pages also give the spool's, the nozzle's and
+/// the tolerance under a name with "diameter" in it.
+fn parse_diameter(text: &str) -> Option<f32> {
+    let text = text.trim().trim_end_matches("mm").trim();
+    let d = text.parse::<f32>().ok()?;
+    ((d - 1.75).abs() < 0.1 || (d - 2.85).abs() < 0.1).then_some(d)
+}
+
 fn apply_label_value(label: &str, value: &str, specs: &mut FilamentSpecs, confidence: &mut f32) {
     let is_nozzle = label.contains("nozzle")
         || label.contains("print temp")
@@ -330,9 +374,7 @@ fn apply_label_value(label: &str, value: &str, specs: &mut FilamentSpecs, confid
             specs.density_g_cm3 = Some(d);
         }
     } else if is_diameter && specs.diameter_mm.is_none() {
-        if let Ok(d) = value.trim_end_matches("mm").trim().parse::<f32>() {
-            specs.diameter_mm = Some(d);
-        }
+        specs.diameter_mm = parse_diameter(value);
     }
 }
 
@@ -412,17 +454,8 @@ fn try_regex(text: &str, specs: &mut FilamentSpecs, confidence: &mut f32) {
     // Diameter
     if specs.diameter_mm.is_none() {
         if let Some(cap) = DIAMETER.captures(text) {
-            if let Some(d) = cap.get(1).and_then(|m| m.as_str().parse::<f32>().ok()) {
-                if (d - 1.75_f32).abs() < 0.1 || (d - 2.85_f32).abs() < 0.1 {
-                    specs.diameter_mm = Some(d);
-                }
-            }
+            specs.diameter_mm = cap.get(1).and_then(|m| parse_diameter(m.as_str()));
         }
-    }
-
-    // If we haven't found a diameter, default to 1.75
-    if specs.diameter_mm.is_none() {
-        specs.diameter_mm = Some(1.75);
     }
 
     // Boost confidence slightly if both nozzle and bed found
@@ -652,5 +685,18 @@ mod tests {
             infer_serial("eSUN PLA+ Silk @Bambu Lab A1 0.4 nozzle"),
             "Silk"
         );
+    }
+
+    #[test]
+    fn only_the_filaments_own_diameter_is_taken() {
+        let mut specs = FilamentSpecs::default();
+        let mut read = |label: &str, value: &str| {
+            apply_label_value(label, value, &mut specs, &mut 0.0);
+            specs.diameter_mm
+        };
+        assert_eq!(read("filament diameter", "1.75 \u{b1} 0.02 mm"), None);
+        assert_eq!(read("spool diameter", "200 mm"), None);
+        assert_eq!(read("diameter tolerance", "0.02mm"), None);
+        assert_eq!(read("diameter", "1.75 mm"), Some(1.75));
     }
 }

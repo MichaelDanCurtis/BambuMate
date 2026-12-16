@@ -87,15 +87,91 @@ pub fn ProfileManagementPage() -> impl IntoView {
     // Inline edit state
     let (editing_field, set_editing_field) = signal::<Option<String>>(None);
     let (edit_value, set_edit_value) = signal(String::new());
+    // The text the edit started from: leaving the field unchanged saves
+    // nothing.
+    let edit_start = StoredValue::new(String::new());
 
     // Specs editor state
     let (show_specs_editor, set_show_specs_editor) = signal(false);
     let (editor_specs, set_editor_specs) = signal::<Option<FilamentSpecs>>(None);
     let (specs_loading, set_specs_loading) = signal(false);
+    let (specs_saving, set_specs_saving) = signal(false);
 
-    // Load profiles on mount
+    // Whether `path` is still the open profile. An answer for another one is
+    // dropped, so a slow read can't show one profile under another's name.
+    let still_open = move |path: &str| {
+        selected_path
+            .try_with_untracked(|p| p.as_deref() == Some(path))
+            .unwrap_or(false)
+    };
+
+    // Counts the times a profile was opened: one can be left and opened again.
+    let opening = StoredValue::new(0u32);
+    let same_opening = move |n: u32| opening.try_get_value() == Some(n);
+
+    // Whether the user is in the middle of something a redraw would undo.
+    let editing = Memo::new(move |_| {
+        editing_field.with(Option::is_some) || show_specs_editor.get() || show_duplicate_input.get()
+    });
+    // New values arrived meanwhile: they are read again after the edit.
+    let missed_refresh = RwSignal::new(false);
+
+    // Shows the open profile's current values.
+    let reread_open = move || {
+        let Some(path) = selected_path.get_untracked() else {
+            return;
+        };
+        let before = selected_detail.get_untracked();
+        let opened = opening.get_value();
+        spawn_local(async move {
+            let answer = commands::read_profile(&path).await;
+            if !same_opening(opened) {
+                return;
+            }
+            // The panel changed meanwhile (a save answered): this read may be
+            // older than what it shows, so read again.
+            let changed = selected_detail.with_untracked(|shown| *shown != before);
+            if changed || editing.try_get_untracked().unwrap_or(true) {
+                missed_refresh.try_set(true);
+                return;
+            }
+            let (detail, error) = match answer {
+                Ok(detail) => (Some(detail), None),
+                Err(e) => (selected_detail.get_untracked(), Some(e)),
+            };
+            // Setting a signal redraws the panel, also to the same value.
+            if selected_detail.with_untracked(|shown| *shown != detail) {
+                set_selected_detail.set(detail);
+            }
+            if detail_error.with_untracked(|shown| *shown != error) {
+                set_detail_error.set(error);
+            }
+        });
+    };
+    // Shows what a save wrote. A redraw would undo an edit started since, and
+    // a profile opened again since may hold something newer: then the values
+    // are read again, after the edit.
+    let show_saved = move |path: &str, opened: u32, detail| {
+        if !still_open(path) {
+            return;
+        }
+        if editing.try_get_untracked().unwrap_or(true) || !same_opening(opened) {
+            missed_refresh.try_set(true);
+        } else {
+            set_selected_detail.set(Some(detail));
+            set_detail_error.set(None);
+        }
+    };
+    Effect::new(move |_| {
+        if missed_refresh.get() && !editing.get() {
+            missed_refresh.set(false);
+            reread_open();
+        }
+    });
+
+    // Load profiles on mount. A later reload keeps the page as it is (open
+    // edits, scroll) until the new list is in: `is_loading` starts true.
     let load_profiles = move || {
-        set_is_loading.set(true);
         spawn_local(async move {
             match commands::list_profiles().await {
                 Ok(list) => {
@@ -114,12 +190,17 @@ pub fn ProfileManagementPage() -> impl IntoView {
     };
 
     let agent_refresh = use_context::<crate::agent::drawer::AgentRefresh>();
-    Effect::new(move |_| {
+    Effect::new(move |earlier: Option<()>| {
         // Re-run when the agent writes a profile.
         if let Some(r) = agent_refresh {
             r.0.track();
         }
         load_profiles();
+        if earlier.is_none() {
+            return;
+        }
+        // It may have written the open one.
+        reread_open();
     });
 
     // Select a profile
@@ -135,9 +216,16 @@ pub fn ProfileManagementPage() -> impl IntoView {
         set_show_duplicate_input.set(false);
         set_show_specs_editor.set(false);
         set_editor_specs.set(None);
+        missed_refresh.set(false);
+        opening.update_value(|n| *n += 1);
+        let opened = opening.get_value();
 
         spawn_local(async move {
-            match commands::read_profile(&path).await {
+            let answer = commands::read_profile(&path).await;
+            if !same_opening(opened) {
+                return;
+            }
+            match answer {
                 Ok(detail) => {
                     set_selected_detail.set(Some(detail));
                     set_detail_error.set(None);
@@ -160,8 +248,10 @@ pub fn ProfileManagementPage() -> impl IntoView {
             match commands::delete_profile(&path).await {
                 Ok(()) => {
                     set_action_success.set(Some("Profile deleted".to_string()));
-                    set_selected_path.set(None);
-                    set_selected_detail.set(None);
+                    if still_open(&path) {
+                        set_selected_path.set(None);
+                        set_selected_detail.set(None);
+                    }
                     if let Ok(list) = commands::list_profiles().await {
                         set_profiles.set(list);
                     }
@@ -213,6 +303,9 @@ pub fn ProfileManagementPage() -> impl IntoView {
         let val = edit_value.get();
 
         set_editing_field.set(None);
+        if edit_start.with_value(|start| *start == val) {
+            return;
+        }
 
         // Bug fix: previously the auto-JSON heuristic parsed *any* input that
         // happened to look like JSON — booleans, `null`, or a number written
@@ -226,10 +319,14 @@ pub fn ProfileManagementPage() -> impl IntoView {
             format!("\"{}\"", val.replace('\\', "\\\\").replace('"', "\\\""))
         };
 
+        let opening = opening.get_value();
         spawn_local(async move {
             match commands::update_profile_field(&path, &field, &json_val).await {
                 Ok(detail) => {
-                    set_selected_detail.set(Some(detail));
+                    show_saved(&path, opening, detail);
+                    if field == "name" || field == "filament_type" {
+                        load_profiles();
+                    }
                     set_action_success.set(Some(format!("Updated '{}'", field)));
                 }
                 Err(e) => set_action_error.set(Some(e)),
@@ -246,16 +343,24 @@ pub fn ProfileManagementPage() -> impl IntoView {
         set_specs_loading.set(true);
         set_action_error.set(None);
         set_action_success.set(None);
+        let opening = opening.get_value();
 
         spawn_local(async move {
-            match commands::extract_specs_from_profile(&path).await {
+            let answer = commands::extract_specs_from_profile(&path).await;
+            set_specs_loading.set(false);
+            // Not in place of a form that is being saved.
+            let saving = specs_saving.try_get_untracked().unwrap_or(true)
+                && show_specs_editor.try_get_untracked().unwrap_or(true);
+            if saving || !same_opening(opening) {
+                return;
+            }
+            match answer {
                 Ok(specs) => {
                     set_editor_specs.set(Some(specs));
                     set_show_specs_editor.set(true);
                 }
                 Err(e) => set_action_error.set(Some(format!("Failed to load specs: {}", e))),
             }
-            set_specs_loading.set(false);
         });
     };
 
@@ -266,14 +371,25 @@ pub fn ProfileManagementPage() -> impl IntoView {
             Some(p) => p,
             None => return,
         };
+        // What the form was filled with: only what differs is written.
+        let Some(opened) = editor_specs.get_untracked() else {
+            return;
+        };
         set_action_error.set(None);
+        set_specs_saving.set(true);
+        let opening = opening.get_value();
 
         spawn_local(async move {
-            match commands::save_profile_specs(&path, &specs).await {
+            let answer = commands::save_profile_specs(&path, &opened, &specs).await;
+            set_specs_saving.try_set(false);
+            match answer {
                 Ok(detail) => {
-                    set_selected_detail.set(Some(detail));
-                    set_show_specs_editor.set(false);
-                    set_editor_specs.set(None);
+                    // Not a form opened since.
+                    if same_opening(opening) {
+                        set_show_specs_editor.set(false);
+                        set_editor_specs.set(None);
+                    }
+                    show_saved(&path, opening, detail);
                     set_action_success.set(Some("Profile specs saved".to_string()));
                     // Refresh list in case name changed
                     if let Ok(list) = commands::list_profiles().await {
@@ -361,7 +477,8 @@ pub fn ProfileManagementPage() -> impl IntoView {
                             <div class="profile-list-panel">
                                 <For
                                     each=move || filtered_profiles()
-                                    key=|p| p.path.clone()
+                                    // A row is drawn once per key: the shown fields are part of it.
+                                    key=|p| (p.path.clone(), p.name.clone(), p.filament_type.clone())
                                     children=move |p| {
                                         let path = p.path.clone();
                                         let path_click = path.clone();
@@ -468,6 +585,7 @@ pub fn ProfileManagementPage() -> impl IntoView {
                                                         <button
                                                             class="btn btn-secondary btn-edit-specs"
                                                             disabled=move || specs_loading.get()
+                                                                || (specs_saving.get() && show_specs_editor.get())
                                                             on:click=move |_| open_specs_editor()
                                                         >
                                                             {move || if specs_loading.get() { "Loading…" } else { "Edit specs" }}
@@ -533,6 +651,7 @@ pub fn ProfileManagementPage() -> impl IntoView {
                                                                         cancel_label="Cancel"
                                                                         show_printer=false
                                                                         fill_defaults=false
+                                                                        busy=specs_saving
                                                                     />
                                                                 }.into_any();
                                                             }
@@ -577,6 +696,7 @@ pub fn ProfileManagementPage() -> impl IntoView {
                                                                                                 <span
                                                                                                     on:click=move |_| {
                                                                                                         set_editing_field.set(Some(key_click.clone()));
+                                                                                                        edit_start.set_value(val_click.clone());
                                                                                                         set_edit_value.set(val_click.clone());
                                                                                                         set_action_error.set(None);
                                                                                                         set_action_success.set(None);

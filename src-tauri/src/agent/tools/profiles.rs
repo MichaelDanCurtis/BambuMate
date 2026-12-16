@@ -79,8 +79,7 @@ fn latest_backup(profile: &Path) -> Option<PathBuf> {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with(&format!("{stem}_")))
-                .unwrap_or(false)
+                .is_some_and(|n| crate::profile::writer::is_backup_of(&stem, n))
         })
         .collect();
     matches.sort();
@@ -203,15 +202,18 @@ async fn write(reg: &ToolRegistry, args: &Value) -> ToolOutput {
         Ok(p) => p,
         Err(e) => return ToolOutput::error(e.to_string()),
     };
+    let keys: Vec<String> = changes.keys().cloned().collect();
+    let raw: &mut Map<String, Value> = profile.raw_mut();
+    for (k, v) in changes {
+        match crate::commands::profile::keep_field_shape(&k, raw.get(&k), v) {
+            Ok(v) => raw.insert(k, v),
+            Err(reason) => return ToolOutput::error(format!("{k}: {reason}")),
+        };
+    }
     let backup = match backup_profile(&path) {
         Ok(b) => b,
         Err(e) => return ToolOutput::error(format!("backup failed: {e}")),
     };
-    let keys: Vec<String> = changes.keys().cloned().collect();
-    let raw: &mut Map<String, Value> = profile.raw_mut();
-    for (k, v) in changes {
-        raw.insert(k, v);
-    }
     match write_profile_edit(&profile, &path) {
         Ok(outcome) => {
             note_new_preset_write(&outcome, &path);
@@ -262,6 +264,15 @@ fn resolve_backup_path(profile_path: &Path, backup_path: &str) -> Result<PathBuf
         return Err(format!(
             "{backup_path} is outside the profile's backups folder"
         ));
+    }
+    // The folder holds the backups of all presets beside this one.
+    let name = canon_backup.file_name().and_then(|n| n.to_str());
+    let stem = profile_path.file_stem().and_then(|s| s.to_str());
+    if !stem
+        .zip(name)
+        .is_some_and(|(stem, name)| crate::profile::writer::is_backup_of(stem, name))
+    {
+        return Err(format!("{backup_path} is a backup of another profile"));
     }
     Ok(canon_backup)
 }
@@ -319,7 +330,19 @@ async fn install(reg: &ToolRegistry, args: &Value) -> ToolOutput {
         Err(e) => return e,
     };
     let running = reg.host().bambu_studio_running();
-    if running
+    // Installing over a preset changes it, so the same rules apply as for a
+    // write: the user is asked, unless this session made the preset.
+    let target = reg
+        .host()
+        .staged_filename(&staged)
+        .zip(reg.host().user_filament_dir().ok())
+        .map(|(name, dir)| dir.join(name));
+    let replaced = target.and_then(|path| path.canonicalize().ok());
+    if let Some(path) = &replaced {
+        if let Err(e) = reg.ensure_write_allowed(path).await {
+            return ToolOutput::error(e);
+        }
+    } else if running
         && !reg
             .asks()
             .confirm(
@@ -332,7 +355,8 @@ async fn install(reg: &ToolRegistry, args: &Value) -> ToolOutput {
     }
     match reg.host().install_staged(&staged, running).await {
         Ok(v) => {
-            if let Some(p) = v.get("installed_path").and_then(|p| p.as_str()) {
+            let installed = v.get("installed_path").and_then(|p| p.as_str());
+            if let (Some(p), None) = (installed, &replaced) {
                 let p = PathBuf::from(p);
                 reg.mark_created(&p.canonicalize().unwrap_or(p));
             }
@@ -499,6 +523,23 @@ mod tests {
         });
         answer_next(&mut rx, &reg, "Yes").await;
         assert!(await_timeout(t).await.ok);
+        // Another preset's backup, whose name sorts after this one's.
+        let other = h
+            .user_dir
+            .path()
+            .join(".backups/My PLA_Fast_20991231_235959.json");
+        fs::write(
+            &other,
+            r#"{"name":"My PLA_Fast","nozzle_temperature":["250"]}"#,
+        )
+        .unwrap();
+        let out = reg
+            .call(
+                "bm_rollback",
+                json!({"path":"My PLA.json","backup_path": other.to_string_lossy()}),
+            )
+            .await;
+        assert!(out.summary().contains("another profile"));
         let out = reg.call("bm_rollback", json!({"path":"My PLA.json"})).await;
         assert!(out.ok, "{}", out.summary());
         let body = fs::read_to_string(h.user_dir.path().join("My PLA.json")).unwrap();
@@ -547,6 +588,32 @@ mod tests {
             )
             .await;
         assert!(out.ok, "{}", out.summary());
+    }
+
+    #[tokio::test]
+    async fn installing_over_a_preset_asks_first_and_does_not_count_as_creating_it() {
+        let h = Arc::new(FakeHost::new());
+        let mine = h.user_dir.path().join("Polymaker PLA.json");
+        fs::write(&mine, PLA).unwrap();
+        let (reg, mut rx) = registry_with(h.clone());
+        let reg = Arc::new(reg);
+        let install = || {
+            let reg = reg.clone();
+            tokio::spawn(async move {
+                reg.call("bm_install_profile", json!({"staged_id":"stg1"}))
+                    .await
+            })
+        };
+        let refused = install();
+        answer_next(&mut rx, &reg, "No").await;
+        assert!(!await_timeout(refused).await.ok);
+        assert_eq!(fs::read_to_string(&mine).unwrap(), PLA);
+
+        let allowed = install();
+        answer_next(&mut rx, &reg, "Yes").await;
+        let out = await_timeout(allowed).await;
+        assert!(out.ok, "{}", out.summary());
+        assert!(!reg.was_created(&mine.canonicalize().unwrap()));
     }
 
     #[tokio::test]

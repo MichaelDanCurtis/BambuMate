@@ -329,33 +329,39 @@ pub async fn validate_model(
         get_key_for_provider(&provider)?
     };
 
-    let text_result = crate::scraper::extraction::generate_specs_from_knowledge(
+    let text_check = crate::scraper::extraction::generate_specs_from_knowledge(
         "Bambu PLA Basic",
         &provider,
         &model,
         &api_key,
-    )
-    .await;
-
-    let text_ok = text_result.is_ok();
-    let text_message = match text_result {
-        Ok(_) => "Filament search check passed.".to_string(),
-        Err(e) => format!("Filament search check failed: {}", e),
-    };
-
+    );
     let probe_image = build_probe_image_bytes()?;
     let mut probe_settings = std::collections::HashMap::new();
     probe_settings.insert("nozzle_temperature".to_string(), 220.0);
     probe_settings.insert("hot_plate_temp".to_string(), 60.0);
-    let vision_result = crate::analyzer::analyze_image(
+    let vision_check = crate::analyzer::analyze_image(
         &probe_image,
         &probe_settings,
         "PLA",
         &provider,
         &model,
         &api_key,
-    )
-    .await;
+    );
+    // Both at once, except on a local server, which would queue the second one
+    // until it times out, and on Kimi, which refuses a request over the
+    // account's limit of simultaneous ones.
+    let one_at_a_time = matches!(provider.as_str(), "local" | "kimi");
+    let (text_result, vision_result) = if one_at_a_time {
+        (text_check.await, vision_check.await)
+    } else {
+        tokio::join!(text_check, vision_check)
+    };
+
+    let text_ok = text_result.is_ok();
+    let text_message = match text_result {
+        Ok(_) => "Filament search check passed.".to_string(),
+        Err(e) => format!("Filament search check failed: {}", e),
+    };
 
     let vision_ok = vision_result.is_ok();
     let vision_message = match vision_result {

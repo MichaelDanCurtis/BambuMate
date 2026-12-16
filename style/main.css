@@ -369,9 +369,16 @@ body {
     text-decoration: none;
 }
 
-.btn:disabled {
+.btn:disabled,
+.spec-field-input:disabled,
+.spec-field-select:disabled {
     opacity: 0.4;
     cursor: not-allowed;
+}
+
+/* A fieldset won't shrink below its content by default. */
+.specs-editor {
+    min-width: 0;
 }
 
 .btn-primary {

@@ -11,6 +11,10 @@ use super::image_prep::{image_media_type, prepare_image};
 use super::prompts::{build_defect_analysis_prompt, defect_report_schema};
 use super::types::DefectReport;
 use crate::mapper::DetectedDefect;
+use crate::scraper::extraction::{
+    chat_reply_text, claude_reply_text, cloud_send_error, parse_json_response, reply_tokens,
+    CLOUD_TIMEOUT, CONNECT_TIMEOUT,
+};
 use crate::str_utils::truncate_with_ellipsis;
 
 /// Analyze an image for print defects using the specified AI provider.
@@ -99,18 +103,13 @@ pub(crate) async fn complete_vision_json(
 ) -> Result<serde_json::Value, String> {
     let base64_image = prepare_image(image_bytes)?;
     let text = vision_reply(provider, model, api_key, prompt, &base64_image, schema).await?;
-    crate::scraper::extraction::parse_json_response(&text)
+    parse_json_response(&text)
 }
 
 /// Parse the raw JSON response into a DefectReport.
 fn parse_defect_report(response_text: &str) -> Result<DefectReport, String> {
-    let json: serde_json::Value = serde_json::from_str(response_text).map_err(|e| {
-        let truncated = truncate_with_ellipsis(response_text, 500, "...");
-        format!(
-            "Failed to parse defect report JSON: {}. Response: {}",
-            e, truncated
-        )
-    })?;
+    // Models without a JSON mode often wrap the report in a code fence.
+    let json = parse_json_response(response_text)?;
 
     // Parse defects array
     let defects: Vec<DetectedDefect> = json["defects"]
@@ -143,7 +142,7 @@ fn parse_defect_report(response_text: &str) -> Result<DefectReport, String> {
 /// Build a reqwest client with timeout for vision API calls.
 ///
 /// Vision calls need longer than text calls, so this client uses a 90 s
-/// default. A `OnceLock` gives us process-wide reuse of the connection
+/// default for a local server; cloud calls set their own. A `OnceLock` gives us process-wide reuse of the connection
 /// pool and TLS state — every vision request formerly built a fresh
 /// client and paid the ~50–200 ms TLS handshake.
 fn build_api_client() -> Result<reqwest::Client, String> {
@@ -153,6 +152,7 @@ fn build_api_client() -> Result<reqwest::Client, String> {
     }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
+        .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
     let _ = SHARED.set(client.clone());
@@ -194,7 +194,7 @@ async fn call_claude_vision(
 
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": reply_tokens("claude", model),
         "messages": [{
             "role": "user",
             "content": [
@@ -225,16 +225,11 @@ async fn call_claude_vision(
         .header("x-api-key", api_key)
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
+        .timeout(CLOUD_TIMEOUT)
         .json(&body)
         .send()
         .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "Vision API timeout after 90s for provider 'claude'".to_string()
-            } else {
-                format!("Vision API request failed for claude: {}", e)
-            }
-        })?;
+        .map_err(|e| cloud_send_error("Vision API", "claude", &e))?;
 
     let body_text = handle_api_response(response, "claude").await?;
 
@@ -242,10 +237,7 @@ async fn call_claude_vision(
     let resp_json: serde_json::Value = serde_json::from_str(&body_text)
         .map_err(|e| format!("Failed to parse Claude response: {}", e))?;
 
-    resp_json["content"][0]["text"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "No text content in Claude vision response".to_string())
+    claude_reply_text(&resp_json)
 }
 
 /// Call OpenAI Vision API.
@@ -260,7 +252,7 @@ async fn call_openai_vision(
 
     let body = serde_json::json!({
         "model": model,
-        "max_completion_tokens": 1024,
+        "max_completion_tokens": reply_tokens("openai", model),
         "messages": [{
             "role": "user",
             "content": [
@@ -291,26 +283,18 @@ async fn call_openai_vision(
         .post("https://api.openai.com/v1/chat/completions")
         .header("Authorization", format!("Bearer {}", api_key))
         .header("content-type", "application/json")
+        .timeout(CLOUD_TIMEOUT)
         .json(&body)
         .send()
         .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "Vision API timeout after 90s for provider 'openai'".to_string()
-            } else {
-                format!("Vision API request failed for openai: {}", e)
-            }
-        })?;
+        .map_err(|e| cloud_send_error("Vision API", "openai", &e))?;
 
     let body_text = handle_api_response(response, "openai").await?;
 
     let resp_json: serde_json::Value = serde_json::from_str(&body_text)
         .map_err(|e| format!("Failed to parse OpenAI response: {}", e))?;
 
-    resp_json["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "No content in OpenAI vision response".to_string())
+    chat_reply_text(&resp_json, "OpenAI")
 }
 
 /// Call Kimi Vision API (uses json_object mode).
@@ -326,7 +310,7 @@ async fn call_kimi_vision(
     // If Kimi doesn't support vision, this will return an error
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": reply_tokens("kimi", model),
         "messages": [{
             "role": "user",
             "content": [
@@ -351,26 +335,18 @@ async fn call_kimi_vision(
         .post("https://api.moonshot.cn/v1/chat/completions")
         .header("Authorization", format!("Bearer {}", api_key))
         .header("content-type", "application/json")
+        .timeout(CLOUD_TIMEOUT)
         .json(&body)
         .send()
         .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "Vision API timeout after 90s for provider 'kimi'".to_string()
-            } else {
-                format!("Vision API request failed for kimi: {}", e)
-            }
-        })?;
+        .map_err(|e| cloud_send_error("Vision API", "kimi", &e))?;
 
     let body_text = handle_api_response(response, "kimi").await?;
 
     let resp_json: serde_json::Value = serde_json::from_str(&body_text)
         .map_err(|e| format!("Failed to parse Kimi response: {}", e))?;
 
-    resp_json["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "No content in Kimi vision response".to_string())
+    chat_reply_text(&resp_json, "Kimi")
 }
 
 /// Call OpenRouter Vision API.
@@ -385,7 +361,7 @@ async fn call_openrouter_vision(
 
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": reply_tokens("openrouter", model),
         "messages": [{
             "role": "user",
             "content": [
@@ -416,26 +392,18 @@ async fn call_openrouter_vision(
         .post("https://openrouter.ai/api/v1/chat/completions")
         .header("Authorization", format!("Bearer {}", api_key))
         .header("content-type", "application/json")
+        .timeout(CLOUD_TIMEOUT)
         .json(&body)
         .send()
         .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "Vision API timeout after 90s for provider 'openrouter'".to_string()
-            } else {
-                format!("Vision API request failed for openrouter: {}", e)
-            }
-        })?;
+        .map_err(|e| cloud_send_error("Vision API", "openrouter", &e))?;
 
     let body_text = handle_api_response(response, "openrouter").await?;
 
     let resp_json: serde_json::Value = serde_json::from_str(&body_text)
         .map_err(|e| format!("Failed to parse OpenRouter response: {}", e))?;
 
-    resp_json["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "No content in OpenRouter vision response".to_string())
+    chat_reply_text(&resp_json, "OpenRouter")
 }
 
 /// Call a local OpenAI-compatible vision API (LM Studio, Ollama, etc.).
@@ -487,13 +455,13 @@ async fn call_local_vision(
         .send()
         .await
         .map_err(|e| {
-            if e.is_timeout() {
-                "Vision API timeout after 90s for local server".to_string()
-            } else if e.is_connect() {
+            if e.is_connect() {
                 format!(
                     "Cannot connect to local server at {}. Is your local model server running?",
                     base_url
                 )
+            } else if e.is_timeout() {
+                "Vision API timeout after 90s for local server".to_string()
             } else {
                 format!("Vision API request failed for local server: {}", e)
             }
@@ -554,10 +522,7 @@ async fn call_local_vision(
     let resp_json: serde_json::Value = serde_json::from_str(&body_text)
         .map_err(|e| format!("Failed to parse local server response: {}", e))?;
 
-    resp_json["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "No content in local server vision response".to_string())
+    chat_reply_text(&resp_json, "The local server")
 }
 
 #[cfg(test)]
@@ -579,6 +544,12 @@ mod tests {
         assert_eq!(report.defects[0].defect_type, "stringing");
         assert_eq!(report.overall_quality, "acceptable");
         assert_eq!(report.notes, Some("Minor stringing visible".to_string()));
+    }
+
+    #[test]
+    fn a_fenced_defect_report_is_read() {
+        let reply = "```json\n{\"defects\": [], \"overall_quality\": \"good\"}\n```";
+        assert_eq!(parse_defect_report(reply).unwrap().overall_quality, "good");
     }
 
     #[test]

@@ -185,7 +185,12 @@ pub fn SettingsPage() -> impl IntoView {
         set_models_error.set(None);
         set_models.set(vec![]);
         spawn_local(async move {
-            match commands::list_models(&provider).await {
+            let answer = commands::list_models(&provider).await;
+            // Another provider was chosen since: its own answer is coming.
+            if ai_provider.try_get_untracked().as_ref() != Some(&provider) {
+                return;
+            }
+            match answer {
                 Ok(response) => {
                     set_vision_available.set(response.vision_available);
                     set_catalog_recommended.set(response.recommended_id);
@@ -295,18 +300,17 @@ pub fn SettingsPage() -> impl IntoView {
             set_model_checking.set(true);
             set_model_status.set(Some("Checking model compatibility...".to_string()));
             let check = commands::validate_model(&provider, &model).await;
-            match check {
-                // Vision + text OK: save silently and continue.
-                Ok(result) if result.text_ok && result.vision_ok => {}
+            let saved = match check {
+                Ok(result) if result.text_ok && result.vision_ok => {
+                    "Model configuration saved and validated.".to_string()
+                }
                 // Bug fix: previously a text-only-capable model could never be
                 // saved because both flags were required. Text-capable models
                 // are now saved with a warning explaining vision is unavailable.
-                Ok(result) if result.text_ok => {
-                    set_model_status.set(Some(format!(
-                        "Saved. Note: vision is unavailable for this model ({}). Analysis-based features stay disabled.",
-                        result.vision_message
-                    )));
-                }
+                Ok(result) if result.text_ok => format!(
+                    "Saved. Note: vision is unavailable for this model ({}). Analysis-based features stay disabled.",
+                    result.vision_message
+                ),
                 Ok(result) => {
                     set_model_status.set(Some(format!(
                         "{} {}",
@@ -320,14 +324,13 @@ pub fn SettingsPage() -> impl IntoView {
                     set_model_checking.set(false);
                     return;
                 }
-            }
+            };
 
             let model_result = commands::set_preference("ai_model", &model).await;
             let provider_result = commands::set_preference("ai_provider", &provider).await;
             match (model_result, provider_result) {
                 (Ok(()), Ok(())) => {
-                    set_model_status
-                        .set(Some("Model configuration saved and validated.".to_string()));
+                    set_model_status.set(Some(saved));
                     // Refresh feature flags so analysis-gated UI updates immediately.
                     if let Ok(flags) = commands::get_feature_flags().await {
                         ff_ctx.set_flags.set(flags);
@@ -348,7 +351,11 @@ pub fn SettingsPage() -> impl IntoView {
         set_model_status.set(None);
         spawn_local(async move {
             let _ = commands::refresh_model_catalog(&provider).await;
-            match commands::list_models(&provider).await {
+            let answer = commands::list_models(&provider).await;
+            if ai_provider.try_get_untracked().as_ref() != Some(&provider) {
+                return;
+            }
+            match answer {
                 Ok(response) => {
                     set_vision_available.set(response.vision_available);
                     set_catalog_recommended.set(response.recommended_id);
@@ -774,7 +781,8 @@ pub fn SettingsPage() -> impl IntoView {
                     <Show when=move || model_status.get().is_some()>
                         <span class={move || {
                             let msg = model_status.get().unwrap_or_default().to_lowercase();
-                            if msg.contains("failed") {
+                            // A saved text-only model says why vision "failed".
+                            if msg.contains("failed") && !msg.starts_with("saved") {
                                 "status-text status-error"
                             } else if model_checking.get() {
                                 "status-text"

@@ -84,7 +84,8 @@ pub fn is_jpeg(b: &[u8]) -> bool {
 
 /// TCP then TLS to the target, mapping failures: nothing listening (or
 /// a reset/close during the handshake) is `Refused`, a certificate the
-/// verifier rejects is `Tls`.
+/// verifier rejects is `Tls`. A printer that can't be reached is `Other`,
+/// which is tried again: `Refused` waits for the user.
 pub async fn connect_tls(target: &CameraTarget) -> Result<TlsStream<TcpStream>, CameraError> {
     let tcp = tokio::time::timeout(
         CONNECT_WAIT,
@@ -94,7 +95,7 @@ pub async fn connect_tls(target: &CameraTarget) -> Result<TlsStream<TcpStream>, 
     .map_err(|_| CameraError::Other {
         message: "The printer's camera didn't answer.".into(),
     })?
-    .map_err(|_| CameraError::Refused)?;
+    .map_err(|e| connect_error(&e))?;
     let name = ServerName::try_from(target.serial.clone()).map_err(|_| CameraError::Tls)?;
     let connector = TlsConnector::from(Arc::clone(&target.tls));
     match tokio::time::timeout(CONNECT_WAIT, connector.connect(name, tcp)).await {
@@ -107,6 +108,18 @@ pub async fn connect_tls(target: &CameraTarget) -> Result<TlsStream<TcpStream>, 
         } else {
             CameraError::Refused
         }),
+    }
+}
+
+/// A failed TCP connect. Only the printer itself can refuse; "no route" and
+/// the like mean the network is down, as after a Wi-Fi drop or a wake.
+fn connect_error(e: &std::io::Error) -> CameraError {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset => CameraError::Refused,
+        _ => CameraError::Other {
+            message: "The printer's camera didn't answer.".into(),
+        },
     }
 }
 
@@ -329,6 +342,21 @@ mod tests {
         target.port = cam.addr.port();
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         assert_eq!(run(&target, tx).await, CameraError::Tls);
+    }
+
+    #[test]
+    fn a_printer_that_cannot_be_reached_is_tried_again() {
+        use std::io::ErrorKind;
+        for (kind, waits) in [
+            (ErrorKind::ConnectionRefused, true),
+            (ErrorKind::ConnectionReset, true),
+            (ErrorKind::HostUnreachable, false),
+            (ErrorKind::NetworkUnreachable, false),
+            (ErrorKind::NetworkDown, false),
+        ] {
+            let refused = connect_error(&kind.into()) == CameraError::Refused;
+            assert_eq!(refused, waits, "{kind:?}");
+        }
     }
 
     #[tokio::test]

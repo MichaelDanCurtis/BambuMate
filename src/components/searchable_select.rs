@@ -9,6 +9,32 @@ pub struct SelectOption {
     pub group: String,
 }
 
+/// Options shown at once; typing narrows the rest. Bambu Studio installs
+/// thousands of presets, and drawing them all froze the page on each key.
+const SHOWN_LIMIT: usize = 60;
+
+/// The options that match `query`, grouped, at most [`SHOWN_LIMIT`] of them,
+/// and how many match in all.
+fn grouped(options: &[SelectOption], query: &str) -> (Vec<(String, Vec<SelectOption>)>, usize) {
+    let query = query.to_lowercase();
+    let mut total = 0;
+    let mut groups: Vec<(String, Vec<SelectOption>)> = Vec::new();
+    for opt in options {
+        if !query.is_empty() && !opt.label.to_lowercase().contains(&query) {
+            continue;
+        }
+        total += 1;
+        if total > SHOWN_LIMIT {
+            continue;
+        }
+        match groups.iter_mut().find(|(name, _)| *name == opt.group) {
+            Some((_, items)) => items.push(opt.clone()),
+            None => groups.push((opt.group.clone(), vec![opt.clone()])),
+        }
+    }
+    (groups, total)
+}
+
 /// A searchable dropdown select component.
 ///
 /// Replaces a native `<select>` with a text input that filters options
@@ -36,37 +62,11 @@ pub fn SearchableSelect(
             return String::new();
         }
         options
-            .get()
-            .iter()
-            .find(|o| o.value == val)
-            .map(|o| o.label.clone())
+            .with(|all| all.iter().find(|o| o.value == val).map(|o| o.label.clone()))
             .unwrap_or(val)
     };
 
-    // Filter and group options based on search text
-    let grouped_options = move || {
-        let query = search_text.get().to_lowercase();
-        let all = options.get();
-
-        let filtered: Vec<_> = if query.is_empty() {
-            all
-        } else {
-            all.into_iter()
-                .filter(|o| o.label.to_lowercase().contains(&query))
-                .collect()
-        };
-
-        let total = filtered.len();
-        let mut groups: Vec<(String, Vec<SelectOption>)> = Vec::new();
-        for opt in filtered {
-            if let Some(g) = groups.iter_mut().find(|(name, _)| *name == opt.group) {
-                g.1.push(opt);
-            } else {
-                groups.push((opt.group.clone(), vec![opt]));
-            }
-        }
-        (groups, total)
-    };
+    let grouped_options = move || options.with(|all| search_text.with(|query| grouped(all, query)));
 
     let on_input_focus = move |_: leptos::ev::FocusEvent| {
         set_is_open.set(true);
@@ -256,7 +256,11 @@ pub fn SearchableSelect(
                     }
                 }).collect();
 
-                let count_label = format!("{} profile{}", count, if count == 1 { "" } else { "s" });
+                let mut count_label =
+                    format!("{} profile{}", count, if count == 1 { "" } else { "s" });
+                if count > SHOWN_LIMIT {
+                    count_label.push_str(". Type more to narrow the list.");
+                }
 
                 view! {
                     <div class="ss-dropdown" id={dropdown_id.clone()}>
@@ -268,5 +272,30 @@ pub fn SearchableSelect(
                 }.into_any()
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_list_is_cut_and_still_counted() {
+        let option = |i: usize, group: &str| SelectOption {
+            value: format!("/{group}/{i}"),
+            label: format!("{group} PLA {i}"),
+            group: group.to_string(),
+        };
+        let mut all: Vec<_> = (0..5).map(|i| option(i, "Mine")).collect();
+        all.extend((0..2000).map(|i| option(i, "Factory")));
+
+        let (groups, total) = grouped(&all, "");
+        assert_eq!(total, 2005);
+        let sizes: Vec<_> = groups.iter().map(|(n, v)| (n.as_str(), v.len())).collect();
+        assert_eq!(sizes, [("Mine", 5), ("Factory", SHOWN_LIMIT - 5)]);
+
+        let (groups, total) = grouped(&all, "factory pla 1999");
+        assert_eq!((groups.len(), total), (1, 1));
+        assert_eq!(groups[0].1[0].value, "/Factory/1999");
     }
 }

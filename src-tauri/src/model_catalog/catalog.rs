@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 use tracing::{debug, info, warn};
 
-use super::recommend::classify_tier;
+use super::recommend::{classify_tier, UNSUITABLE_TIER};
 
 const BUNDLED_MODELS_DEV: &str = include_str!("../../resources/model_catalog/models_dev.json");
 const BUNDLED_OPENROUTER: &str = include_str!("../../resources/model_catalog/openrouter.json");
@@ -37,6 +37,9 @@ pub struct CatalogEntry {
     pub input_cost: Option<f32>,
     pub output_cost: Option<f32>,
     pub context: Option<u32>,
+    /// Most tokens the model can write in one reply, when the catalog says.
+    #[serde(default)]
+    pub output: Option<u32>,
     pub is_preview: bool,
     pub quality_tier: u8,
 }
@@ -78,9 +81,49 @@ pub async fn get_catalog(app: &AppHandle, provider: &str) -> Vec<CatalogEntry> {
         }
         Err(e) => warn!("Live catalog fetch failed for {}: {}", provider, e),
     }
-    let entries = bundled_snapshot(provider);
+    let entries = offline_entries(app, provider);
     memory_put(&key, &entries);
     entries
+}
+
+/// What to use when the live catalog can't be read: the last copy saved, old
+/// or not, plus what only the snapshot the app shipped with knows. Either can
+/// be the newer one, as an update brings a new snapshot.
+fn offline_entries(app: &AppHandle, provider: &str) -> Vec<CatalogEntry> {
+    let saved = disk_read(app, provider).map(|cache| cache.entries);
+    with_missing(saved.unwrap_or_default(), bundled_snapshot(provider))
+}
+
+fn with_missing(mut entries: Vec<CatalogEntry>, more: Vec<CatalogEntry>) -> Vec<CatalogEntry> {
+    let known: std::collections::HashSet<String> = entries.iter().map(|e| e.id.clone()).collect();
+    entries.extend(more.into_iter().filter(|e| !known.contains(&e.id)));
+    entries
+}
+
+/// The model to use when the user never chose one: the recommended one of
+/// the catalog the app shipped with, so it can't name a model that was gone
+/// before this version. A local server uses whatever it has loaded.
+pub fn default_model(provider: &str) -> String {
+    let vision: Vec<CatalogEntry> = bundled_snapshot(provider)
+        .into_iter()
+        .filter(CatalogEntry::supports_vision)
+        .collect();
+    super::recommend::pick_recommended(&vision).unwrap_or_else(|| "default".to_string())
+}
+
+/// `most`, or less where the model allows less: a provider refuses a request
+/// that asks for more than the model can write, or for more than fits beside
+/// the prompt in its context window, half of which is left to the prompt.
+/// Only older models are that limited, so the catalog the app shipped with
+/// knows them.
+pub fn reply_tokens(provider: &str, model: &str, most: u32) -> u32 {
+    let catalog = bundled_snapshot(provider);
+    let Some(entry) = resolve_id(provider, model, &catalog) else {
+        return most;
+    };
+    let own = entry.output.filter(|limit| *limit > 0);
+    let half = entry.context.filter(|size| *size > 0).map(|size| size / 2);
+    [own, half].into_iter().flatten().fold(most, u32::min)
 }
 
 pub async fn fetch_now(app: &AppHandle, provider: &str) -> Vec<CatalogEntry> {
@@ -91,8 +134,8 @@ pub async fn fetch_now(app: &AppHandle, provider: &str) -> Vec<CatalogEntry> {
             entries
         }
         Err(e) => {
-            warn!("fetch_now failed for {}: {} — using bundled", provider, e);
-            let entries = bundled_snapshot(provider);
+            warn!("fetch_now failed for {}: {}", provider, e);
+            let entries = offline_entries(app, provider);
             memory_put(provider, &entries);
             entries
         }
@@ -153,16 +196,31 @@ fn disk_cache_path(app: &AppHandle, provider: &str) -> Option<PathBuf> {
     cache_dir(app).map(|d| d.join(format!("{}.json", provider)))
 }
 
+/// Raised when entries saved by an older version would mislead this one.
+/// 1: quality tiers know which models draw pictures instead of answering.
+const CACHE_FORMAT: u32 = 1;
+
 #[derive(Serialize, Deserialize)]
 struct DiskCache {
+    /// Required, so a file from before there was one doesn't parse.
+    format: u32,
     fetched_at: SystemTime,
     entries: Vec<CatalogEntry>,
 }
 
-fn disk_load(app: &AppHandle, provider: &str) -> Option<Vec<CatalogEntry>> {
+fn disk_read(app: &AppHandle, provider: &str) -> Option<DiskCache> {
     let path = disk_cache_path(app, provider)?;
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let cache: DiskCache = serde_json::from_str(&raw).ok()?;
+    parse_cache(&std::fs::read_to_string(&path).ok()?)
+}
+
+fn parse_cache(raw: &str) -> Option<DiskCache> {
+    serde_json::from_str::<DiskCache>(raw)
+        .ok()
+        .filter(|cache| cache.format == CACHE_FORMAT)
+}
+
+fn disk_load(app: &AppHandle, provider: &str) -> Option<Vec<CatalogEntry>> {
+    let cache = disk_read(app, provider)?;
     if cache.fetched_at.elapsed().ok()? > disk_ttl(provider) {
         debug!("Disk cache expired for {}", provider);
         return None;
@@ -178,6 +236,7 @@ fn disk_load(app: &AppHandle, provider: &str) -> Option<Vec<CatalogEntry>> {
 fn disk_save(app: &AppHandle, provider: &str, entries: &[CatalogEntry]) -> Result<(), String> {
     let path = disk_cache_path(app, provider).ok_or("app_data_dir unavailable")?;
     let cache = DiskCache {
+        format: CACHE_FORMAT,
         fetched_at: SystemTime::now(),
         entries: entries.to_vec(),
     };
@@ -298,6 +357,13 @@ async fn fetch_live(provider: &str) -> Result<Vec<CatalogEntry>, String> {
     }
 }
 
+/// An image generator also takes photos and answers in text, and is often the
+/// newest and cheapest of its family, but it isn't made for reading specs or
+/// judging a print.
+fn draws_pictures(output_modalities: &[String]) -> bool {
+    output_modalities.iter().any(|m| m == "image")
+}
+
 // ---- models.dev parser ------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -328,6 +394,8 @@ struct ModelsDevModel {
 struct ModelsDevModalities {
     #[serde(default)]
     input: Vec<String>,
+    #[serde(default)]
+    output: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -342,6 +410,8 @@ struct ModelsDevCost {
 struct ModelsDevLimit {
     #[serde(default)]
     context: Option<u32>,
+    #[serde(default)]
+    output: Option<u32>,
 }
 
 pub fn parse_models_dev(raw: &str, provider_key: &str) -> Result<Vec<CatalogEntry>, String> {
@@ -362,7 +432,10 @@ pub fn parse_models_dev(raw: &str, provider_key: &str) -> Result<Vec<CatalogEntr
         let release_date = m.release_date.as_deref().and_then(parse_release_date);
         let name = m.name.clone().unwrap_or_else(|| m.id.clone());
         let is_preview = detect_preview(&m.id, &name);
-        let quality_tier = classify_tier(provider_key, &m.id, &name);
+        let quality_tier = match &m.modalities {
+            Some(md) if draws_pictures(&md.output) => UNSUITABLE_TIER,
+            _ => classify_tier(provider_key, &m.id, &name),
+        };
 
         out.push(CatalogEntry {
             id: m.id.clone(),
@@ -372,6 +445,7 @@ pub fn parse_models_dev(raw: &str, provider_key: &str) -> Result<Vec<CatalogEntr
             input_cost: m.cost.as_ref().and_then(|c| c.input),
             output_cost: m.cost.as_ref().and_then(|c| c.output),
             context: m.limit.as_ref().and_then(|l| l.context),
+            output: m.limit.as_ref().and_then(|l| l.output),
             is_preview,
             quality_tier,
         });
@@ -409,12 +483,22 @@ struct OpenRouterModel {
     architecture: Option<OpenRouterArch>,
     #[serde(default)]
     pricing: Option<OpenRouterPricing>,
+    #[serde(default)]
+    top_provider: Option<OpenRouterTopProvider>,
+}
+
+#[derive(Deserialize)]
+struct OpenRouterTopProvider {
+    #[serde(default)]
+    max_completion_tokens: Option<u32>,
 }
 
 #[derive(Deserialize, Default)]
 struct OpenRouterArch {
     #[serde(default)]
     input_modalities: Vec<String>,
+    #[serde(default)]
+    output_modalities: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -454,7 +538,10 @@ pub fn parse_openrouter(raw: &str) -> Result<Vec<CatalogEntry>, String> {
             .unwrap_or((None, None));
         let name = m.name.clone().unwrap_or_else(|| m.id.clone());
         let is_preview = detect_preview(&m.id, &name);
-        let quality_tier = classify_tier("openrouter", &m.id, &name);
+        let quality_tier = match &m.architecture {
+            Some(a) if draws_pictures(&a.output_modalities) => UNSUITABLE_TIER,
+            _ => classify_tier("openrouter", &m.id, &name),
+        };
 
         out.push(CatalogEntry {
             id: m.id,
@@ -464,6 +551,7 @@ pub fn parse_openrouter(raw: &str) -> Result<Vec<CatalogEntry>, String> {
             input_cost,
             output_cost,
             context: m.context_length,
+            output: m.top_provider.and_then(|t| t.max_completion_tokens),
             is_preview,
             quality_tier,
         });
@@ -629,11 +717,68 @@ mod tests {
             input_cost: Some(1.0),
             output_cost: Some(4.0),
             context: Some(200_000),
+            output: None,
             is_preview: false,
             quality_tier: 4,
         }];
         let hit = resolve_id("kimi", "kimi-k2.6-2026-04-21", &catalog);
         assert!(hit.is_some());
+    }
+
+    #[test]
+    fn a_reply_limit_never_exceeds_what_the_model_can_write() {
+        assert_eq!(reply_tokens("openai", "gpt-4-turbo", 8192), 4096);
+        assert_eq!(reply_tokens("openrouter", "amazon/nova-pro-v1", 8192), 5120);
+        // Its context is 8192 tokens, for the prompt and the reply together.
+        let small = "meta-llama/llama-3-8b-instruct";
+        assert_eq!(reply_tokens("openrouter", small, 8192), 4096);
+        for provider in BUNDLED_PROVIDERS {
+            let model = default_model(provider);
+            assert_eq!(reply_tokens(provider, &model, 8192), 8192, "{model}");
+        }
+        assert_eq!(reply_tokens("openai", "not-a-model", 8192), 8192);
+    }
+
+    #[test]
+    fn a_catalog_saved_by_an_older_version_is_read_again() {
+        let cache = DiskCache {
+            format: CACHE_FORMAT,
+            fetched_at: SystemTime::now(),
+            entries: bundled_snapshot("openrouter"),
+        };
+        let mut saved = serde_json::to_value(&cache).unwrap();
+        assert!(parse_cache(&saved.to_string()).is_some());
+        saved["format"] = 0.into();
+        assert!(parse_cache(&saved.to_string()).is_none());
+        saved.as_object_mut().unwrap().remove("format");
+        assert!(parse_cache(&saved.to_string()).is_none());
+    }
+
+    #[test]
+    fn offline_the_saved_catalog_is_completed_from_the_bundled_one() {
+        let bundled = bundled_snapshot("claude");
+        let mut saved = vec![bundled[0].clone()];
+        saved[0].name = "As saved".into();
+        let merged = with_missing(saved, bundled.clone());
+        assert_eq!(merged.len(), bundled.len());
+        assert_eq!(merged[0].name, "As saved");
+        assert_eq!(with_missing(vec![], bundled.clone()).len(), bundled.len());
+    }
+
+    #[test]
+    fn every_provider_has_a_default_model_from_its_own_catalog() {
+        for provider in BUNDLED_PROVIDERS {
+            let model = default_model(provider);
+            let known = bundled_snapshot(provider);
+            let entry = known.iter().find(|e| e.id == model);
+            assert!(
+                entry.is_some_and(|e| e.supports_vision()
+                    && e.quality_tier >= super::super::recommend::MIN_QUALITY_TIER),
+                "{provider}: {model}"
+            );
+            assert!(!model.contains("image"), "{provider}: {model}");
+        }
+        assert_eq!(default_model("local"), "default");
     }
 
     #[test]

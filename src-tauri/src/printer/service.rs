@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -402,6 +403,9 @@ struct Live {
     /// The running client's parameters; `None` once stopped.
     key: Option<ConnKey>,
     connection: ConnectionState,
+    /// A full report has arrived since the connection last changed, so
+    /// `state` is at least as new as anything a test could read.
+    heard_full: bool,
     merger: ReportMerger,
     state: Option<PrinterState>,
     model: Option<String>,
@@ -425,6 +429,7 @@ impl Live {
             config: None,
             key: None,
             connection: ConnectionState::Disconnected,
+            heard_full: false,
             merger: ReportMerger::default(),
             state: None,
             model: None,
@@ -453,8 +458,16 @@ impl Live {
     /// counts nothing as watched until the job is reported again.
     fn set_connection(&mut self, state: ConnectionState) {
         self.connection = state;
+        self.heard_full = false;
         if let Some(link) = self.journal.as_mut() {
             link.unwatch();
+        }
+    }
+
+    /// Shows the report a Test connection read, without the journal.
+    fn show_tested(&mut self, report: &[u8]) {
+        if let Ok(Report::Status { print, full }) = parse_report(report) {
+            self.state = Some(self.merger.apply(&print, full));
         }
     }
 
@@ -523,8 +536,24 @@ struct Inner {
     /// Never locked together with `live`.
     filament: Mutex<FilamentCache>,
     dirty: watch::Sender<u64>,
+    /// A connection event went out since the last view: send the next view
+    /// even if it equals that one, so the page settles on it.
+    resend: AtomicBool,
+    /// The full report the last Test connection read; see
+    /// [`PrinterService::keep_tested_report`]. Locked while `live` is, so a
+    /// Save at the same moment finds the report in one place or the other.
+    tested: Mutex<Option<TestedReport>>,
+    /// Held while slot assignments are read and shown, so a slow reader
+    /// can't put back an older list. Locked before `live`.
+    showing_assignments: Mutex<()>,
     /// To the sequencer, the only task that starts and ends clients.
     commands: mpsc::UnboundedSender<Command>,
+}
+
+struct TestedReport {
+    serial: String,
+    report: Vec<u8>,
+    at: Instant,
 }
 
 /// One client connection's tasks.
@@ -588,6 +617,9 @@ impl PrinterService {
             live: Mutex::new(Live::empty(0)),
             filament: Mutex::new(FilamentCache::new()),
             dirty,
+            resend: AtomicBool::new(false),
+            tested: Mutex::new(None),
+            showing_assignments: Mutex::new(()),
             commands,
         });
         tauri::async_runtime::spawn(emit_loop(Arc::downgrade(&inner), dirty_rx));
@@ -637,6 +669,32 @@ impl PrinterService {
         });
     }
 
+    /// Connects again now, after a test showed that the printer answers the
+    /// saved settings: a client that couldn't reach it waits up to a minute
+    /// between tries, and one it refused has stopped. Does nothing while
+    /// connected, or if `config` and `params` aren't what the service connects
+    /// with.
+    pub fn reconnect(&self, config: &PrinterConfig, params: ClientParams) {
+        let key = ConnKey::new(config, &params);
+        // Checked and changed under one lock: a Save or Remove at the same
+        // moment must not be undone.
+        let generation = {
+            let mut live = self.inner.live.lock().unwrap();
+            if live.key.as_ref() != Some(&key) || live.connection == ConnectionState::Connected {
+                return;
+            }
+            live.generation += 1;
+            live.set_connection(ConnectionState::Connecting);
+            live.generation
+        };
+        self.announce(&ConnectionState::Connecting);
+        self.send(Command {
+            generation,
+            start: Some(params),
+            done: None,
+        });
+    }
+
     /// Takes `config` without a restart if the running client already uses
     /// `key` and isn't stopped on a state that needs the user.
     fn update_in_place(&self, config: &PrinterConfig, key: &ConnKey) -> bool {
@@ -666,10 +724,12 @@ impl PrinterService {
     /// The merged report and derived state are kept when the serial is
     /// unchanged; a different printer starts from nothing.
     fn configure(&self, mut config: PrinterConfig, key: Option<ConnKey>) -> u64 {
+        let showing = self.inner.showing_assignments.lock().unwrap();
         let assignments = self.load_assignments(&config.serial);
-        let cloud_sync = cloud_sync_map(&assignments);
+        let cloud_sync = assignments.as_deref().map(cloud_sync_map);
         let generation = {
             let mut live = self.inner.live.lock().unwrap();
+            let tested = self.take_tested_report(&config.serial);
             let generation = live.generation + 1;
             let same_printer = live
                 .config
@@ -691,14 +751,66 @@ impl PrinterService {
             }
             live.config = Some(config);
             live.key = key;
+            if let Some(report) = tested.filter(|_| live.state.is_none()) {
+                live.show_tested(&report);
+            }
             live.set_connection(ConnectionState::Connecting);
-            live.assignments = assignments;
-            live.cloud_sync = cloud_sync;
+            // Not read: the same printer keeps its list, another one has none.
+            if let (Some(assignments), Some(cloud_sync)) = (assignments, cloud_sync) {
+                live.assignments = assignments;
+                live.cloud_sync = cloud_sync;
+            }
             generation
         };
-        self.inner.events.connection(&ConnectionState::Connecting);
-        self.mark_dirty();
+        drop(showing);
+        self.announce(&ConnectionState::Connecting);
         generation
+    }
+
+    /// Sends a connection event, and a view after it.
+    fn announce(&self, state: &ConnectionState) {
+        self.inner.events.connection(state);
+        self.inner.resend.store(true, Ordering::SeqCst);
+        self.mark_dirty();
+    }
+
+    /// Takes the full report Test connection read from printer `serial`.
+    /// The test used up the printer's `pushall`, so the live connection
+    /// can't ask for a full report for minutes. When this printer is the
+    /// configured one, its state becomes this report, unless the live
+    /// connection has a full report of its own, which its later updates keep
+    /// newer than this one; for another printer it is kept for the
+    /// connection a save would start. The print journal isn't told: it
+    /// records what the live connection hears, though that is read on top of
+    /// this report.
+    pub fn keep_tested_report(&self, serial: &str, report: Vec<u8>) {
+        let mut live = self.inner.live.lock().unwrap();
+        if live.config.as_ref().is_some_and(|c| c.serial == serial) {
+            if live.heard_full {
+                return;
+            }
+            live.show_tested(&report);
+            drop(live);
+            self.mark_dirty();
+            self.schedule_filament_refresh();
+            return;
+        }
+        *self.inner.tested.lock().unwrap() = Some(TestedReport {
+            serial: serial.to_string(),
+            report,
+            at: Instant::now(),
+        });
+    }
+
+    /// The kept report, if it is this printer's and no older than the
+    /// `pushall` limit: after that the live connection gets its own. Another
+    /// printer's stays, for when that one is saved.
+    fn take_tested_report(&self, serial: &str) -> Option<Vec<u8>> {
+        let mut tested = self.inner.tested.lock().unwrap();
+        tested
+            .take_if(|t| t.serial == serial)
+            .filter(|t| t.at.elapsed() < self.inner.timing.pushall_interval)
+            .map(|t| t.report)
     }
 
     /// Disconnects and forgets the printer's live state. The client gets
@@ -768,8 +880,7 @@ impl PrinterService {
             start: None,
             done,
         });
-        self.inner.events.connection(&ConnectionState::Disconnected);
-        self.mark_dirty();
+        self.announce(&ConnectionState::Disconnected);
     }
 
     pub fn connection(&self) -> ConnectionState {
@@ -791,7 +902,7 @@ impl PrinterService {
     /// Whether a Test connection for `request` would test exactly what the
     /// running client connects with: the same IP, serial and pin, and no
     /// typed access code or the same one.
-    fn runs(&self, request: &PrinterConfig, typed_code: Option<&str>) -> bool {
+    pub(crate) fn runs(&self, request: &PrinterConfig, typed_code: Option<&str>) -> bool {
         let live = self.inner.live.lock().unwrap();
         let (Some(config), Some(key)) = (&live.config, &live.key) else {
             return false;
@@ -811,7 +922,9 @@ impl PrinterService {
     /// (see [`runs`](Self::runs)): answers from the live connection instead
     /// of opening a second MQTT session to the printer. Waits up to `wait`
     /// for the live connection to settle: connected with a report, or a
-    /// failure. `None` when `request` isn't the running printer.
+    /// failure. `None` when `request` isn't the running printer, or when
+    /// the live connection had already failed: that says nothing about the
+    /// printer now, and there is no session to be second to.
     pub async fn live_test(
         &self,
         request: &PrinterConfig,
@@ -819,6 +932,10 @@ impl PrinterService {
         wait: Duration,
     ) -> Option<TestOutcome> {
         if !self.runs(request, typed_code) {
+            return None;
+        }
+        let before = self.connection();
+        if before == ConnectionState::Unreachable || before.needs_user() {
             return None;
         }
         let deadline = tokio::time::Instant::now() + wait;
@@ -909,7 +1026,7 @@ impl PrinterService {
         preset_path: Option<&str>,
     ) -> Result<PrinterView, String> {
         check_slot(ams_id, tray_id)?;
-        let (serial, generation) = self.current()?;
+        let serial = self.current_serial()?;
         self.history()?.assign_slot(
             &serial,
             ams_id,
@@ -918,15 +1035,15 @@ impl PrinterService {
             filament_id,
             preset_path,
         )?;
-        self.reload_assignments(&serial, generation);
+        self.reload_assignments(&serial);
         Ok(self.view())
     }
 
     pub fn clear_slot(&self, ams_id: u32, tray_id: u32) -> Result<PrinterView, String> {
         check_slot(ams_id, tray_id)?;
-        let (serial, generation) = self.current()?;
+        let serial = self.current_serial()?;
         self.history()?.clear_slot(&serial, ams_id, tray_id)?;
-        self.reload_assignments(&serial, generation);
+        self.reload_assignments(&serial);
         Ok(self.view())
     }
 
@@ -944,16 +1061,18 @@ impl PrinterService {
         &self,
         resolve: &mut dyn FnMut(&SlotAssignment) -> Option<String>,
     ) {
-        let Ok((serial, generation)) = self.current() else {
+        let Ok(serial) = self.current_serial() else {
             return;
         };
-        let mut assignments = self.load_assignments(&serial);
         let missing = |a: &SlotAssignment| {
             a.filament_id
                 .as_deref()
                 .is_none_or(|id| id.trim().is_empty())
         };
-        for a in assignments.iter_mut().filter(|a| missing(a)) {
+        let Some(assignments) = self.load_assignments(&serial) else {
+            return;
+        };
+        for a in assignments.iter().filter(|a| missing(a)) {
             let Some(id) = resolve(a).filter(|id| !id.trim().is_empty()) else {
                 continue;
             };
@@ -963,16 +1082,16 @@ impl PrinterService {
             if let Err(e) = saved {
                 tracing::warn!("could not save a resolved filament id: {e}");
             }
-            a.filament_id = Some(id);
         }
-        self.apply_assignments(generation, assignments);
+        // Read again: looking an id up can take seconds, in which another
+        // slot may have been assigned.
+        self.reload_assignments(&serial);
     }
 
-    /// The configured printer's serial and the connection generation.
-    fn current(&self) -> Result<(String, u64), String> {
+    /// The configured printer's serial.
+    fn current_serial(&self) -> Result<String, String> {
         let live = self.inner.live.lock().unwrap();
-        let serial = live_serial(&live).ok_or("No printer configured")?;
-        Ok((serial, live.generation))
+        Ok(live_serial(&live).ok_or("No printer configured")?)
     }
 
     fn history(&self) -> Result<RefinementHistory, String> {
@@ -984,28 +1103,26 @@ impl PrinterService {
         RefinementHistory::new(path)
     }
 
-    fn load_assignments(&self, serial: &str) -> Vec<SlotAssignment> {
-        match self.history().and_then(|h| h.list_slot_assignments(serial)) {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!("could not load slot assignments: {e}");
-                Vec::new()
-            }
-        }
+    /// `None` if they can't be read: that is not the same as having none.
+    fn load_assignments(&self, serial: &str) -> Option<Vec<SlotAssignment>> {
+        self.history()
+            .and_then(|h| h.list_slot_assignments(serial))
+            .inspect_err(|e| tracing::warn!("could not load slot assignments: {e}"))
+            .ok()
     }
 
-    /// Re-reads `serial`'s assignments. They are dropped if the printer was
-    /// restarted or replaced (`generation` changed) while they were read.
-    fn reload_assignments(&self, serial: &str, generation: u64) {
-        let assignments = self.load_assignments(serial);
-        self.apply_assignments(generation, assignments);
-    }
-
-    fn apply_assignments(&self, generation: u64, assignments: Vec<SlotAssignment>) {
+    /// Re-reads `serial`'s assignments. They are dropped if that printer was
+    /// replaced or removed while they were read; a reconnect changes nothing
+    /// about them.
+    fn reload_assignments(&self, serial: &str) {
+        let _showing = self.inner.showing_assignments.lock().unwrap();
+        let Some(assignments) = self.load_assignments(serial) else {
+            return;
+        };
         let cloud_sync = cloud_sync_map(&assignments);
         {
             let mut live = self.inner.live.lock().unwrap();
-            if live.generation != generation {
+            if live_serial(&live).as_deref() != Some(serial) {
                 return;
             }
             live.assignments = assignments;
@@ -1151,8 +1268,7 @@ impl PrinterService {
                 ClientEvent::Connection(state) => {
                     live.set_connection(state.clone());
                     drop(live);
-                    self.inner.events.connection(&state);
-                    self.mark_dirty();
+                    self.announce(&state);
                     return;
                 }
                 ClientEvent::CaVerified => {
@@ -1173,6 +1289,7 @@ impl PrinterService {
                     }
                     Ok(Report::Status { print, full }) => {
                         let state = live.merger.apply(&print, full);
+                        live.heard_full |= full;
                         live.watch_journal(&state, Fresh::of(&print));
                         let has_errors = !state.hms.is_empty() || state.print_error.is_some();
                         live.state = Some(state);
@@ -1217,8 +1334,7 @@ impl PrinterService {
             }
             live.set_connection(ConnectionState::Disconnected);
         }
-        self.inner.events.connection(&ConnectionState::Disconnected);
-        self.mark_dirty();
+        self.announce(&ConnectionState::Disconnected);
     }
 
     /// Whether a client of `generation` that ended on its own should be
@@ -1298,6 +1414,17 @@ async fn sequence(
                     }
                 }
                 waiting.extend(command.done.take());
+                // Sent before the change that started this client, and only
+                // now received.
+                if running
+                    .as_ref()
+                    .is_some_and(|r| r.generation > command.generation)
+                {
+                    for done in waiting {
+                        let _ = done.send(());
+                    }
+                    continue;
+                }
                 restart_at = None;
                 if let Some(old) = running.take() {
                     old.retire().await;
@@ -1404,8 +1531,10 @@ fn live_serial(live: &Live) -> Option<String> {
 }
 
 /// Emits the view after each change, then waits, so bursts of reports
-/// collapse into at most two events a second.
+/// collapse into at most two events a second. A report that changes nothing
+/// the page shows (the printer sends one about every second) emits nothing.
 async fn emit_loop(inner: Weak<Inner>, mut dirty: watch::Receiver<u64>) {
+    let mut last: Option<PrinterView> = None;
     while dirty.changed().await.is_ok() {
         let Some(inner) = inner.upgrade() else {
             return;
@@ -1414,7 +1543,13 @@ async fn emit_loop(inner: Weak<Inner>, mut dirty: watch::Receiver<u64>) {
             inner: inner.clone(),
         }
         .view();
-        inner.events.state(&view);
+        // Cleared after the view is read: a connection event in between
+        // marks the view dirty again and sends one more.
+        let resend = inner.resend.swap(false, Ordering::SeqCst);
+        if resend || last.as_ref() != Some(&view) {
+            inner.events.state(&view);
+            last = Some(view);
+        }
         drop(inner);
         tokio::time::sleep(EMIT_INTERVAL).await;
     }
@@ -1433,7 +1568,7 @@ mod tests {
     use crate::printer::testbroker::FakeBroker;
     use crate::printer::tls::testpki::TestCa;
     use crate::slicer::settings::{tests::fake_bambu_root, PresetCache};
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     // The pushall limit is process-wide per serial, and the client tests
     // number their serials `0948AB…`; a separate prefix keeps these tests
@@ -1839,6 +1974,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_test_after_a_live_failure_is_a_real_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        let serial = "0948SV000000015";
+        let ca = TestCa::new("Test Printer CA");
+        let broker = FakeBroker::start(&ca.leaf(serial), serial, "12345678", H2D_FULL).await;
+        svc.start_with(
+            config_for(serial),
+            broker_params(&ca, &broker, serial, "wrong"),
+        );
+        wait_for(|| svc.connection() == ConnectionState::AuthFailed).await;
+        assert!(svc.runs(&config_for(serial), None));
+        assert_eq!(
+            svc.live_test(&config_for(serial), None, Duration::from_secs(5))
+                .await,
+            None,
+            "the old failure is not the answer"
+        );
+        svc.stop();
+    }
+
+    #[tokio::test]
+    async fn the_first_start_shows_the_report_the_test_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        svc.keep_tested_report("0948SV000000099", H2D_FULL.as_bytes().to_vec());
+        svc.configure_for_test(config());
+        assert!(svc.view().state.is_none(), "another printer's report");
+        svc.configure_for_test(config_for("0948SV000000099"));
+        assert!(svc.view().state.is_some(), "kept for its own printer");
+
+        let (svc, _rec) = service(&dir);
+        svc.keep_tested_report(SERIAL, H2D_FULL.as_bytes().to_vec());
+        let generation = svc.configure_for_test(config());
+        let full = svc.view().state.expect("the test's report");
+        svc.handle_event(
+            generation,
+            ClientEvent::Report(H2D_DELTA_PROGRESS.as_bytes().to_vec()),
+        );
+        let merged = svc.view().state.unwrap();
+        assert_eq!(merged.mc_percent, Some(7), "deltas land on top of it");
+        assert_eq!(merged.ams_units, full.ams_units);
+    }
+
+    #[tokio::test]
+    async fn a_save_while_the_tested_report_arrives_still_gets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        // Both sides wait here, the save first.
+        let held = svc.inner.tested.lock().unwrap();
+        let save = {
+            let svc = svc.clone();
+            std::thread::spawn(move || svc.configure_for_test(config()))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let test = {
+            let svc = svc.clone();
+            std::thread::spawn(move || {
+                svc.keep_tested_report(SERIAL, H2D_FULL.as_bytes().to_vec());
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+        save.join().unwrap();
+        test.join().unwrap();
+        assert!(svc.view().state.is_some());
+    }
+
+    #[tokio::test]
+    async fn assignments_that_cannot_be_read_stay_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        svc.configure_for_test(config());
+        svc.assign_slot(0, 0, "Acme PLA", Some("P4d6ae04"), None)
+            .unwrap();
+        std::fs::write(dir.path().join("history.db"), "not a database").unwrap();
+        let count = || svc.inner.live.lock().unwrap().assignments.len();
+        svc.refresh_assignments();
+        assert_eq!(count(), 1, "a failed refresh");
+        svc.configure_for_test(config());
+        assert_eq!(count(), 1, "a reconnect");
+        svc.configure_for_test(config_for("0948SV000000099"));
+        assert_eq!(count(), 0, "another printer");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_slow_reload_never_puts_back_older_assignments() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        svc.configure_for_test(config());
+        let preset = dir.path().join("Old.json");
+        svc.assign_slot(0, 0, "Old", None, preset.to_str()).unwrap();
+        // Reading this .info blocks until the test writes it.
+        let info = preset.with_extension("info");
+        let made = std::process::Command::new("mkfifo").arg(&info).status();
+        assert!(made.unwrap().success());
+        let slow = {
+            let svc = svc.clone();
+            std::thread::spawn(move || svc.reload_assignments(SERIAL))
+        };
+        // Opens only once the slow reload has its rows and reads the file.
+        let mut pipe = std::fs::OpenOptions::new().write(true).open(&info).unwrap();
+        let assign = {
+            let svc = svc.clone();
+            std::thread::spawn(move || svc.assign_slot(0, 0, "New", None, None).map(|_| ()))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        pipe.write_all(b"setting_id = x\n").unwrap();
+        drop(pipe);
+        slow.join().unwrap();
+        assign.join().unwrap().unwrap();
+        let live = svc.inner.live.lock().unwrap();
+        assert_eq!(live.assignments[0].preset_name, "New");
+    }
+
+    #[tokio::test]
+    async fn a_test_after_an_outage_replaces_the_old_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        let generation = svc.configure_for_test(config());
+        for body in [H2D_FULL, H2D_DELTA_PROGRESS] {
+            svc.handle_event(generation, ClientEvent::Report(body.as_bytes().to_vec()));
+        }
+        svc.handle_event(
+            generation,
+            ClientEvent::Connection(ConnectionState::Unreachable),
+        );
+        let percent = || svc.view().state.unwrap().mc_percent;
+        assert_eq!(percent(), Some(7));
+
+        let mut now: serde_json::Value = serde_json::from_str(H2D_FULL).unwrap();
+        now["print"]["mc_percent"] = 64.into();
+        let tested = now.to_string().into_bytes();
+        svc.keep_tested_report(SERIAL, tested.clone());
+        assert_eq!(percent(), Some(64));
+        // Nothing is left over to undo a later report.
+        assert!(svc.take_tested_report(SERIAL).is_none());
+
+        // Back again: what it heard before the outage is still old news.
+        let report = |body: &str| ClientEvent::Report(body.as_bytes().to_vec());
+        svc.handle_event(generation, report(H2D_DELTA_PROGRESS));
+        svc.handle_event(
+            generation,
+            ClientEvent::Connection(ConnectionState::Connected),
+        );
+        svc.keep_tested_report(SERIAL, tested.clone());
+        assert_eq!(percent(), Some(64));
+
+        // Once it has its own full report, its updates are the newer ones.
+        svc.handle_event(generation, report(H2D_FULL));
+        svc.handle_event(generation, report(H2D_DELTA_PROGRESS));
+        svc.keep_tested_report(SERIAL, tested);
+        assert_eq!(percent(), Some(7));
+        assert!(svc.take_tested_report(SERIAL).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_report_that_changes_nothing_emits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, rec) = service(&dir);
+        let generation = svc.configure_for_test(config());
+        let report = |body: &str| ClientEvent::Report(body.as_bytes().to_vec());
+        svc.handle_event(generation, report(H2D_FULL));
+        svc.handle_event(generation, report(H2D_DELTA_PROGRESS));
+        let percent = |v: &PrinterView| v.state.as_ref().and_then(|s| s.mc_percent);
+        let last_is_7 = || rec.states.lock().unwrap().last().and_then(percent) == Some(7);
+        wait_for(last_is_7).await;
+        let sent = rec.states.lock().unwrap().len();
+        svc.handle_event(generation, report(H2D_DELTA_PROGRESS));
+        tokio::time::sleep(EMIT_INTERVAL * 3).await;
+        assert_eq!(rec.states.lock().unwrap().len(), sent);
+        // A connection event is always followed by a view.
+        svc.handle_event(
+            generation,
+            ClientEvent::Connection(ConnectionState::Connecting),
+        );
+        wait_for(|| rec.states.lock().unwrap().len() > sent).await;
+    }
+
+    #[tokio::test]
     async fn the_first_ca_verified_connection_is_recorded_once() {
         let dir = tempfile::tempdir().unwrap();
         let (svc, rec) = service(&dir);
@@ -1976,14 +2293,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rec = Arc::new(Recorder::default());
         let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let goes_away = Arc::new(tokio::sync::Notify::new());
         let runner: Runner = {
-            let runs = runs.clone();
+            let (runs, goes_away) = (runs.clone(), goes_away.clone());
             Arc::new(move |_params, events, _timing| {
-                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let goes_away = goes_away.clone();
+                let first = runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                 Box::pin(async move {
-                    let _ = events
-                        .send(ClientEvent::Connection(ConnectionState::AuthFailed))
-                        .await;
+                    let state = if first {
+                        ConnectionState::AuthFailed
+                    } else {
+                        ConnectionState::Connected
+                    };
+                    let _ = events.send(ClientEvent::Connection(state)).await;
+                    if !first {
+                        goes_away.notified().await;
+                        let gone = ClientEvent::Connection(ConnectionState::Unreachable);
+                        let _ = events.send(gone).await;
+                        std::future::pending::<()>().await;
+                    }
                 })
             })
         };
@@ -2005,22 +2333,52 @@ mod tests {
         let rejection = RejectionSlot::default();
         let verifier =
             PrinterCertVerifier::with_trust(&ca.pem, &[], serial, None, rejection.clone()).unwrap();
-        svc.start_with(
-            config_for(serial),
-            ClientParams {
-                host: "127.0.0.1".into(),
-                port: 1,
-                serial: serial.into(),
-                access_code: "12345678".into(),
-                tls: client_config(Arc::new(verifier)).unwrap(),
-                rejection,
-            },
-        );
+        let params = ClientParams {
+            host: "127.0.0.1".into(),
+            port: 1,
+            serial: serial.into(),
+            access_code: "12345678".into(),
+            tls: client_config(Arc::new(verifier)).unwrap(),
+            rejection,
+        };
+        svc.start_with(config_for(serial), params.clone());
         wait_for(|| svc.connection() == ConnectionState::AuthFailed).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(svc.connection(), ConnectionState::AuthFailed);
+
+        // A test that got through with the same settings starts it again; one
+        // with another code or pin, or while connected, changes nothing.
+        let mut other = params.clone();
+        other.access_code = "87654321".into();
+        svc.reconnect(&config_for(serial), other);
+        svc.reconnect(&pinned(serial, "AA:00"), params.clone());
+        assert_eq!(svc.connection(), ConnectionState::AuthFailed);
+        svc.reconnect(&config_for(serial), params.clone());
+        wait_for(|| svc.connection() == ConnectionState::Connected).await;
+        svc.reconnect(&config_for(serial), params.clone());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // A start from before this one that only arrives now doesn't end it:
+        // what it reports still shows.
+        let (done, answered) = oneshot::channel();
+        svc.send(Command {
+            generation: 1,
+            start: Some(params.clone()),
+            done: Some(done),
+        });
+        answered.await.unwrap();
+        goes_away.notify_one();
+        wait_for(|| svc.connection() == ConnectionState::Unreachable).await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Once the printer is removed, a test that ends late starts nothing.
         svc.stop();
+        svc.reconnect(&config_for(serial), params);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(svc.connection(), ConnectionState::Disconnected);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -2050,6 +2408,113 @@ mod tests {
         // Saved: a plain refresh keeps it.
         svc.refresh_assignments();
         assert_eq!(b2(&svc.view()), SlotStatus::Matches);
+    }
+
+    /// Looking a preset's id up can take seconds. A reconnect or another
+    /// assignment meanwhile must not be lost from what the page shows.
+    #[tokio::test]
+    async fn a_slow_refresh_keeps_what_happened_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&dir);
+        svc.configure_for_test(config());
+        svc.assign_slot(1, 1, "Mine", None, Some("/u/Mine.json"))
+            .unwrap();
+        let other = svc.clone();
+        svc.refresh_assignments_with(&mut |_| {
+            other
+                .assign_slot(0, 2, "Acme PETG", Some("P0000001"), None)
+                .unwrap();
+            other.inner.live.lock().unwrap().generation += 1;
+            Some("P4d6ae04".into())
+        });
+        let live = svc.inner.live.lock().unwrap();
+        let mut ids: Vec<_> = live
+            .assignments
+            .iter()
+            .map(|a| (a.preset_name.as_str(), a.filament_id.as_deref()))
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            [("Acme PETG", Some("P0000001")), ("Mine", Some("P4d6ae04"))]
+        );
+    }
+
+    /// A test connection ends at any moment, also while the printer is being
+    /// removed or replaced: what the user did wins.
+    #[tokio::test]
+    async fn a_reconnect_never_undoes_a_remove_or_save_at_the_same_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner: Runner =
+            Arc::new(|_params, events, _timing| Box::pin(async move { events.closed().await }));
+        let timing = Timing {
+            backoff_min: Duration::from_millis(20),
+            backoff_max: Duration::from_millis(40),
+            pushall_interval: Duration::from_secs(300),
+        };
+        let svc = PrinterService::with_runner(
+            Arc::new(Recorder::default()),
+            Some(dir.path().join("history.db")),
+            dir.path().to_path_buf(),
+            "http://127.0.0.1:9/query.php",
+            timing,
+            runner,
+        );
+        let ca = TestCa::new("Test Printer CA");
+        let params = |serial: &str| {
+            let rejection = RejectionSlot::default();
+            let verifier =
+                PrinterCertVerifier::with_trust(&ca.pem, &[], serial, None, rejection.clone())
+                    .unwrap();
+            ClientParams {
+                host: "127.0.0.1".into(),
+                port: 1,
+                serial: serial.into(),
+                access_code: "12345678".into(),
+                tls: client_config(Arc::new(verifier)).unwrap(),
+                rejection,
+            }
+        };
+        let (old, new) = ("0948SV000000018", "0948SV000000019");
+        for round in 0..60 {
+            svc.start_with(config_for(old), params(old));
+            let replace = round % 2 == 0;
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let user = {
+                let (svc, start, params) = (svc.clone(), start.clone(), params(new));
+                let runtime = tokio::runtime::Handle::current();
+                std::thread::spawn(move || {
+                    let _runtime = runtime.enter();
+                    start.wait();
+                    if replace {
+                        svc.start_with(config_for(new), params);
+                    } else {
+                        svc.stop();
+                    }
+                })
+            };
+            let test = {
+                let (svc, start, params) = (svc.clone(), start.clone(), params(old));
+                let runtime = tokio::runtime::Handle::current();
+                std::thread::spawn(move || {
+                    let _runtime = runtime.enter();
+                    start.wait();
+                    svc.reconnect(&config_for(old), params);
+                })
+            };
+            user.join().unwrap();
+            test.join().unwrap();
+            let serial = svc
+                .inner
+                .live
+                .lock()
+                .unwrap()
+                .config
+                .clone()
+                .map(|c| c.serial);
+            assert_eq!(serial.as_deref(), replace.then_some(new), "round {round}");
+        }
+        svc.stop();
     }
 
     #[tokio::test]
@@ -2105,12 +2570,12 @@ mod tests {
     async fn assignments_read_for_a_replaced_printer_are_not_kept() {
         let dir = tempfile::tempdir().unwrap();
         let (svc, _rec) = service(&dir);
-        let old = svc.configure_for_test(config());
+        svc.configure_for_test(config());
         svc.assign_slot(0, 0, "Acme PLA", Some("P4d6ae04"), None)
             .unwrap();
         svc.configure_for_test(config_for("0948SV000000099"));
         // A reload that started before the switch finishes after it.
-        svc.reload_assignments(SERIAL, old);
+        svc.reload_assignments(SERIAL);
         assert!(svc.inner.live.lock().unwrap().assignments.is_empty());
     }
 

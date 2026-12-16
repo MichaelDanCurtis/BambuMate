@@ -7,7 +7,6 @@ pub mod stream;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -48,22 +47,14 @@ impl ClaudeSpawner for ProcessSpawner {
 
     fn spawn(&self, launch: &ClaudeLaunch, cwd: &Path) -> Result<SpawnedClaude, String> {
         let bin = super::locate::locate("claude").ok_or("claude CLI not found")?;
-        let mut cmd = tokio::process::Command::new(&bin);
-        cmd.args(&launch.args)
-            .current_dir(cwd)
-            .env("PATH", super::locate::child_path_env(&bin))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let mut cmd = super::cli_command(&bin);
+        cmd.args(&launch.args).current_dir(cwd);
         for k in &launch.env_remove {
             cmd.env_remove(k);
         }
         for (k, v) in &launch.env_set {
             cmd.env(k, v);
         }
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to start claude: {e}"))?;
@@ -395,18 +386,7 @@ impl ClaudeBackend {
             });
         }
         if let Some(c) = p.child.as_mut() {
-            // On Windows `claude` is a .cmd shim over node: killing the shim
-            // alone leaves node running, so take the whole tree down.
-            #[cfg(windows)]
-            {
-                if let Some(pid) = c.id() {
-                    let _ = crate::process_command::new_command("taskkill")
-                        .args(["/T", "/F", "/PID"])
-                        .arg(pid.to_string())
-                        .output();
-                }
-            }
-            let _ = c.start_kill();
+            super::kill_tree(c);
         }
         p.files.lock().unwrap().take();
         // A write blocked on a dead pipe holds this lock; the kill above
@@ -644,6 +624,21 @@ impl AgentBackend for ClaudeBackend {
             self.stop_proc(session_id, s.proc.take()).await;
         }
     }
+
+    async fn shutdown(&self) {
+        for s in self.sessions.lock().await.values_mut() {
+            let Some(mut p) = s.proc.take() else {
+                continue;
+            };
+            p.detached.store(true, Ordering::SeqCst);
+            if let Some(c) = p.child.as_mut() {
+                super::kill_tree(c);
+            }
+            // Holds the key to BambuMate's tools; nothing else deletes it
+            // once the app is gone.
+            p.files.lock().unwrap().take();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -877,6 +872,26 @@ mod tests {
 
         r.backend.end_session("s1").await;
         assert!(!mcp.exists() && !prompt.exists(), "launch files removed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quitting_kills_the_process_and_removes_its_launch_files() {
+        let (mut p, mut cli) = fake_cli();
+        let (child, pids) = crate::agent::tests::shell_with_child().await;
+        p.child = Some(child);
+        let r = rig(Some("k"), vec![p]);
+        r.backend.start_session("s1", r.opts.clone()).await.unwrap();
+        r.backend.send("s1", 1, text("hi")).await.unwrap();
+        cli.read_user().await;
+        let mcp = arg_after(&r.spawner.launches.lock().unwrap()[0], "--mcp-config");
+
+        r.backend.shutdown().await;
+
+        assert!(!mcp.exists());
+        for pid in pids {
+            crate::agent::tests::assert_dies(pid).await;
+        }
     }
 
     #[tokio::test]

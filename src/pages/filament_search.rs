@@ -57,6 +57,15 @@ pub fn FilamentSearchPage() -> impl IntoView {
 
     // Specs state (after fetching)
     let (current_specs, set_current_specs) = signal::<Option<FilamentSpecs>>(None);
+    // The specs as last edited in the editor, and what they were before any
+    // edit. Says nothing about `current_specs` once those are something else.
+    let edited_from = StoredValue::new(None::<(FilamentSpecs, FilamentSpecs)>);
+    let before_edits = move |specs: &FilamentSpecs| {
+        edited_from.with_value(|pair| {
+            let (edited, before) = pair.as_ref()?;
+            (edited == specs).then(|| before.clone())
+        })
+    };
 
     // Editor state (between FilamentCard and ProfilePreview)
     let (show_editor, set_show_editor) = signal(false);
@@ -133,6 +142,8 @@ pub fn FilamentSearchPage() -> impl IntoView {
                 set_specs_from_merge.set(false);
                 return;
             }
+            // New specs, not the edited ones: Reset starts over.
+            edited_from.set_value(None);
             let material = s.material.clone();
             set_is_searching_base.set(true);
             set_base_profile_matches.set(vec![]);
@@ -399,13 +410,21 @@ pub fn FilamentSearchPage() -> impl IntoView {
     // the per-nozzle AI tuning choice from SpecsEditor. Generates one profile
     // per selected nozzle type sequentially.
     let do_generate_with_specs = move |request: GenerateRequest| {
-        set_generate_results.set(vec![]);
+        if is_generating.get_untracked() {
+            return;
+        }
+        // Setting it redraws the editor, which would put back the values from
+        // before the edits while the profiles are made.
+        if !generate_results.with_untracked(Vec::is_empty) {
+            set_generate_results.set(vec![]);
+        }
         set_install_results.set(vec![]);
         set_pending_installs.set(vec![]);
         set_tuning_notes.set(vec![]);
 
         set_is_generating.set(true);
         let base_profile_path = selected_base_profile_path.get();
+        let generating_for = current_specs.get_untracked();
         spawn_local(async move {
             let GenerateRequest {
                 specs: edited_specs,
@@ -465,10 +484,25 @@ pub fn FilamentSearchPage() -> impl IntoView {
                 }
                 results.push((printer, result));
             }
+            set_is_generating.set(false);
+            // A search started meanwhile: these profiles are for the filament
+            // the user has left, and would show under the new one.
+            let still_here = show_editor.try_get_untracked() == Some(true)
+                && current_specs.try_get_untracked().as_ref() == Some(&generating_for);
+            if !still_here {
+                return;
+            }
             set_tuning_notes.set(notes_by_printer);
             set_pending_installs.set(installs);
             set_generate_results.set(results);
-            set_is_generating.set(false);
+            // Back from here returns to the values as edited. Set once the
+            // editor is gone, as a new value redraws it.
+            set_specs_from_merge.set(true);
+            if let Some(shown) = generating_for {
+                let before = before_edits(&shown).unwrap_or(shown);
+                edited_from.set_value(Some((edited_specs.clone(), before)));
+            }
+            set_current_specs.set(Some(edited_specs));
         });
     };
 
@@ -1018,9 +1052,11 @@ pub fn FilamentSearchPage() -> impl IntoView {
                         return Some(view! {
                             <div class="editor-section">
                                 <SpecsEditor
+                                    reset_to=before_edits(&specs)
                                     specs=specs
                                     on_generate=move |request: GenerateRequest| do_generate_with_specs(request)
                                     on_cancel=move |_| cancel_editor()
+                                    busy=is_generating
                                 />
                             </div>
                         });

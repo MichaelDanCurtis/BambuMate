@@ -225,15 +225,76 @@ SOURCE TEXT:
     )
 }
 
+/// Most bytes of a page sent to the AI.
+const PAGE_LIMIT: usize = 50_000;
+
+/// Most of those bytes the page's title, descriptions and JSON-LD may take.
+const STRUCTURED_LIMIT: usize = 15_000;
+
+/// A page with less text than this is built by its scripts, so the start of
+/// its HTML is sent as well.
+const MIN_PAGE_TEXT: usize = 500;
+
+/// A temperature as pages write it: "210 °C", "210℃" or "210 C".
+static TEMPERATURE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\d\s*(?:[°º˚℃℉]|deg|[cf]\b)").expect("valid regex")
+});
+
+/// Whether `html` is too long to send as it is, so `page_for_prompt` sends
+/// its text instead.
+fn page_is_sent_as_text(html: &str) -> bool {
+    html.len() > PAGE_LIMIT
+}
+
+/// What the page says about itself outside its text, as far as it is sent.
+fn structured_data(html: &str) -> String {
+    let document = scraper::Html::parse_document(html);
+    let mut data = super::html_extractor::head_lines(&document);
+    data.extend(super::html_extractor::json_ld_blocks(&document));
+    crate::str_utils::safe_prefix(&data.join("\n"), STRUCTURED_LIMIT).to_string()
+}
+
+/// Whether the AI was sent all of the page's text, so asking again with the
+/// text alone can't find more.
+pub fn all_text_was_sent(html: &str) -> bool {
+    page_is_sent_as_text(html) && {
+        let text = super::http_client::ScraperHttpClient::html_to_text(html);
+        text.len() <= PAGE_LIMIT - structured_data(html).len()
+    }
+}
+
+/// What to send the AI of a page. A short page goes as it is. Shop pages run
+/// to megabytes and open with scripts and styles, so their first 50 KB hold
+/// no product text at all: those go as their structured data plus the text a
+/// visitor sees.
+fn page_for_prompt(html: &str) -> String {
+    if !page_is_sent_as_text(html) {
+        return html.to_string();
+    }
+    let data = structured_data(html);
+    let text = super::http_client::ScraperHttpClient::html_to_text(html);
+    let text = crate::str_utils::safe_prefix(&text, PAGE_LIMIT - data.len());
+    // A menu can be long while the specs are still in a script.
+    let has_specs = TEMPERATURE.is_match(text) || TEMPERATURE.is_match(&data);
+    if text.trim().len() < MIN_PAGE_TEXT || !has_specs {
+        // A menu doesn't take the room for the HTML.
+        let text = crate::str_utils::safe_prefix(text.trim(), (PAGE_LIMIT - data.len()) / 2);
+        let shown = format!("{data}\n{text}");
+        let start = crate::str_utils::safe_prefix(html, PAGE_LIMIT.saturating_sub(shown.len()));
+        format!("PAGE TEXT:\n{shown}\n\nSTART OF THE PAGE'S HTML:\n{start}")
+    } else if data.is_empty() {
+        text.to_string()
+    } else {
+        format!("PAGE TITLE, DESCRIPTION AND JSON-LD:\n{data}\n\nPAGE TEXT:\n{text}")
+    }
+}
+
 /// Build the extraction prompt for raw HTML content.
 /// Unlike the text extraction prompt, this preserves HTML structure (tables,
 /// meta tags, JSON-LD, spec lists) so the LLM can parse structured data directly.
-/// The HTML is truncated to stay within reasonable token limits.
+/// A page too long to send is reduced to its text and structured data.
 pub fn build_html_extraction_prompt(filament_name: &str, html: &str) -> String {
-    // Truncate HTML to ~50K bytes to stay within context limits. Use a
-    // char-boundary-safe truncate so non-ASCII HTML never panics here.
-    let max_len = 50_000;
-    let truncated = crate::str_utils::safe_prefix(html, max_len);
+    let truncated = page_for_prompt(html);
 
     let schema = filament_specs_schema_text();
     format!(
@@ -813,6 +874,67 @@ mod tests {
             prompt.contains("Return null"),
             "prompt must ask for a sparse patch"
         );
+    }
+
+    #[test]
+    fn a_long_page_is_sent_as_its_text_and_structured_data() {
+        let html = format!(
+            "<html><head><title>PolyTerra</title>\
+             <meta name=\"description\" content=\"Prints at 205\u{b0}C\"><script>{}</script>\
+             <script type=\"application/ld+json\">{{\"name\":\"PolyTerra\"}}</script></head>\
+             <body><p>Nozzle 190-230\u{b0}C</p><p>{}</p></body></html>",
+            "var x = 1;".repeat(20_000),
+            "Shop text. ".repeat(60)
+        );
+        assert!(all_text_was_sent(&html));
+        let prompt = build_html_extraction_prompt("PolyTerra PLA", &html);
+        assert!(prompt.contains("Nozzle 190-230\u{b0}C"));
+        assert!(prompt.contains("{\"name\":\"PolyTerra\"}"));
+        assert!(prompt.contains("Prints at 205\u{b0}C"));
+        assert!(!prompt.contains("var x = 1;"));
+
+        // Built by scripts, so it has no text to send.
+        let scripted = format!(
+            "<head><title>PLA</title></head><script>data={{temp:210}};{}</script>\
+             <p>Bed 60</p>",
+            "var x = 1;".repeat(20_000)
+        );
+        let prompt = page_for_prompt(&scripted);
+        assert!(prompt.contains("temp:210") && prompt.contains("Bed 60"));
+        // Also when it describes itself: that may be just the shop's name.
+        let described = scripted.replace(
+            "</head>",
+            "<script type=\"application/ld+json\">{\"@type\":\"Organization\"}</script></head>",
+        );
+        let prompt = page_for_prompt(&described);
+        assert!(prompt.contains("Organization") && prompt.contains("temp:210"));
+        assert!(prompt.len() <= PAGE_LIMIT + 100);
+        assert!(all_text_was_sent(&scripted));
+        assert!(prompt.len() <= PAGE_LIMIT + 100);
+
+        // Also under a long menu.
+        let menu = format!("<p>{}</p></head>", "Shop all filaments. ".repeat(60));
+        let prompt = page_for_prompt(&scripted.replace("</head>", &menu));
+        assert!(prompt.contains("Shop all") && prompt.contains("temp:210"));
+        let long_menu = format!("<p>{}</p></head>", "Shop all filaments. ".repeat(5_000));
+        let prompt = page_for_prompt(&format!(
+            "<script>data={{temp:210}}</script>{}",
+            scripted.replace("</head>", &long_menu)
+        ));
+        assert!(prompt.contains("Shop all") && prompt.contains("temp:210"));
+        assert!(prompt.len() <= PAGE_LIMIT + 100);
+
+        // However much text a page has, the prompt stays bounded.
+        let wordy = format!("<body><p>{}</p></body>", "wörds ".repeat(50_000));
+        assert!(page_for_prompt(&wordy).len() <= PAGE_LIMIT + 100);
+        assert!(!all_text_was_sent(&wordy), "the rest was cut off");
+    }
+
+    #[test]
+    fn a_short_page_is_sent_as_it_is() {
+        let html = "<table><tr><td>Bed</td><td>60</td></tr></table>";
+        assert_eq!(page_for_prompt(html), html);
+        assert!(!all_text_was_sent(html), "it was sent as HTML");
     }
 
     #[test]

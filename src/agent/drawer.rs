@@ -62,13 +62,24 @@ pub fn AgentEvents() -> impl IntoView {
 
     bridge::listen::<AgentEvent>("agent://event", move |ev| chat.update(|c| c.apply(&ev)));
     let navigate = use_navigate();
+    let changed = move || {
+        if let Some(r) = refresh {
+            r.0.update(|n| *n += 1);
+        }
+    };
     bridge::listen::<UiCommand>("agent://ui", move |cmd| match cmd {
-        UiCommand::Navigate { route, .. } => navigate(&route, Default::default()),
-        UiCommand::Refresh { .. } => {
-            if let Some(r) = refresh {
-                r.0.update(|n| *n += 1);
+        UiCommand::Navigate {
+            route,
+            profile_path,
+        } => {
+            navigate(&route, Default::default());
+            // The agent wrote that profile. Going to the page that is already
+            // open redraws nothing, so say its content changed.
+            if profile_path.is_some() {
+                changed();
             }
         }
+        UiCommand::Refresh { .. } => changed(),
     });
 
     let _keys = window_event_listener(leptos::ev::keydown, move |e| {
@@ -472,10 +483,30 @@ pub fn AgentDrawer() -> impl IntoView {
             </header>
 
             <section class="ag-stream">
-                {move || chat.with(|c| c.entries.clone()).into_iter().map(|entry| view! {
-                    <EntryView entry=entry on_answer=on_answer on_rewind=on_rewind
-                        on_rewind_decide=on_rewind_decide busy=busy />
-                }).collect_view()}
+                // Each entry redraws only when it changes itself. A reply
+                // streams in many small pieces, and redrawing the whole chat
+                // for each one closed opened details and cleared a half-typed
+                // answer.
+                <For
+                    each=move || 0..chat.with(|c| c.entries.len())
+                    key=|i| *i
+                    children=move |i| {
+                        let entry = Memo::new_owning(move |shown: Option<Option<Entry>>| {
+                            chat.with(|c| match (c.entries.get(i), shown) {
+                                // Removed (a rewind): this row is about to go.
+                                (None, shown) => (shown.flatten(), false),
+                                (Some(now), Some(Some(shown))) if *now == shown => {
+                                    (Some(shown), false)
+                                }
+                                (Some(now), _) => (Some(now.clone()), true),
+                            })
+                        });
+                        move || entry.get().map(|entry| view! {
+                            <EntryView entry=entry on_answer=on_answer on_rewind=on_rewind
+                                on_rewind_decide=on_rewind_decide busy=busy />
+                        })
+                    }
+                />
             </section>
 
             <Show when=move || chat.with(|c| !c.todos.is_empty())>

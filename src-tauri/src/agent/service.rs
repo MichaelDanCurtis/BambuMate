@@ -40,6 +40,44 @@ pub struct AgentService {
     full_access: AtomicBool,
 }
 
+/// Longest quitting waits for one backend.
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Clears snapshots and staged uploads from earlier launches. They are
+/// unreachable: there is no resume UI, and each launch starts new sessions.
+///
+/// This runs before the window can draw and there may be thousands of files,
+/// so they are only moved aside here and deleted on a thread. A quit during
+/// that leaves the rest for the next launch.
+fn discard_leftovers(app_data: &std::path::Path) {
+    let trash = set_leftovers_aside(app_data);
+    if trash.exists() {
+        std::thread::spawn(move || {
+            if let Err(e) = std::fs::remove_dir_all(&trash) {
+                tracing::warn!("could not clear old agent files: {e}");
+            }
+        });
+    }
+}
+
+/// Moves the old files into the trash folder and returns it.
+fn set_leftovers_aside(app_data: &std::path::Path) -> PathBuf {
+    let trash = app_data.join("agent-trash");
+    for leftover in ["agent-snapshots", "agent-uploads"] {
+        let from = app_data.join(leftover);
+        if !from.exists() {
+            continue;
+        }
+        let moved = std::fs::create_dir_all(&trash)
+            .and_then(|()| std::fs::rename(&from, trash.join(uuid::Uuid::new_v4().to_string())));
+        if let Err(e) = moved {
+            tracing::warn!("could not set old {leftover} aside: {e}");
+            let _ = std::fs::remove_dir_all(&from);
+        }
+    }
+    trash
+}
+
 impl AgentService {
     pub fn new(
         backends: Vec<Arc<dyn AgentBackend>>,
@@ -49,15 +87,7 @@ impl AgentService {
         app_data: PathBuf,
     ) -> Result<Arc<Self>, String> {
         let store = SessionStore::open(&app_data.join("refinement_history.db"))?;
-        // Snapshots and staged uploads from earlier launches are unreachable:
-        // there is no resume UI, and each launch starts new sessions.
-        for leftover in ["agent-snapshots", "agent-uploads"] {
-            match std::fs::remove_dir_all(app_data.join(leftover)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => tracing::warn!("could not clear old {leftover}: {e}"),
-            }
-        }
+        discard_leftovers(&app_data);
         Ok(Arc::new(Self {
             backends: backends.into_iter().map(|b| (b.provider(), b)).collect(),
             host,
@@ -70,6 +100,19 @@ impl AgentService {
             notes: Mutex::new(HashMap::new()),
             full_access: AtomicBool::new(false),
         }))
+    }
+
+    /// Stops the agents' processes as the app quits. Bounded: a backend busy
+    /// starting a process must not hold up the exit.
+    pub async fn shutdown(&self) {
+        for backend in self.backends.values() {
+            if tokio::time::timeout(SHUTDOWN_WAIT, backend.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!("{:?} agent was busy while quitting", backend.provider());
+            }
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
@@ -640,6 +683,7 @@ mod tests {
             Ok(())
         }
         async fn end_session(&self, _s: &str) {}
+        async fn shutdown(&self) {}
     }
 
     struct Rig {
@@ -1283,6 +1327,23 @@ mod tests {
     // --- Final review, item 7: nothing from earlier launches is kept.
 
     #[test]
+    fn old_files_are_moved_aside_not_deleted_on_the_way_in() {
+        let data = tempfile::tempdir().unwrap();
+        for dir in ["agent-snapshots", "agent-uploads"] {
+            fs::create_dir_all(data.path().join(dir)).unwrap();
+            fs::write(data.path().join(dir).join("old"), dir).unwrap();
+        }
+        let trash = set_leftovers_aside(data.path());
+        let mut moved: Vec<String> = fs::read_dir(&trash)
+            .unwrap()
+            .map(|d| fs::read_to_string(d.unwrap().path().join("old")).unwrap())
+            .collect();
+        moved.sort();
+        assert_eq!(moved, ["agent-snapshots", "agent-uploads"]);
+        assert!(!data.path().join("agent-snapshots").exists());
+    }
+
+    #[test]
     fn new_purges_snapshots_and_uploads_from_earlier_launches() {
         let (tx, _) = broadcast::channel(16);
         let data = tempfile::tempdir().unwrap();
@@ -1292,6 +1353,10 @@ mod tests {
         let uploads = data.path().join("agent-uploads");
         fs::create_dir_all(&uploads).unwrap();
         fs::write(uploads.join("x.png"), "png").unwrap();
+        // Left behind by a quit that came before the deleting was done.
+        let unfinished = data.path().join("agent-trash/earlier");
+        fs::create_dir_all(&unfinished).unwrap();
+        fs::write(unfinished.join("y.png"), "png").unwrap();
 
         let _svc = AgentService::new(
             vec![],
@@ -1304,6 +1369,12 @@ mod tests {
 
         assert!(!data.path().join("agent-snapshots/old-session").exists());
         assert!(!uploads.join("x.png").exists());
+        let trash = data.path().join("agent-trash");
+        let start = std::time::Instant::now();
+        while trash.exists() {
+            assert!(start.elapsed().as_secs() < 10, "the old files stay on disk");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     // --- Final review, item 10: STOP recovers a session whose TurnDone was lost.

@@ -4,7 +4,6 @@ pub mod rpc;
 pub mod translate;
 
 use std::collections::HashMap;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,15 +40,8 @@ impl CodexSpawner for ProcessSpawner {
 
     fn spawn(&self) -> Result<SpawnedCodex, String> {
         let bin = super::locate::locate("codex").ok_or("Codex CLI not found")?;
-        let mut cmd = tokio::process::Command::new(&bin);
-        cmd.arg("app-server")
-            .env("PATH", super::locate::child_path_env(&bin))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
+        let mut cmd = super::cli_command(&bin);
+        cmd.arg("app-server");
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to start codex app-server: {e}"))?;
@@ -143,7 +135,7 @@ impl Shared {
 
 struct Live {
     rpc: Arc<RpcConnection>,
-    _child: Option<tokio::process::Child>,
+    child: Option<tokio::process::Child>,
 }
 
 pub struct CodexBackend {
@@ -241,7 +233,7 @@ impl CodexBackend {
         if let Some(l) = live.as_ref() {
             return Ok((l.rpc.clone(), self.generation.load(Ordering::SeqCst)));
         }
-        let spawned = self.spawner.spawn()?;
+        let mut spawned = self.spawner.spawn()?;
         let (rpc, rx) = RpcConnection::start(spawned.reader, spawned.writer);
         tokio::spawn(dispatch(
             rx,
@@ -258,22 +250,26 @@ impl CodexBackend {
             .await?;
             rpc.notify("initialized", None).await
         };
-        // On any failure `spawned.child` drops here, which kills the process
-        // (kill_on_drop), and `live` stays None so the next call respawns.
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e.to_string()),
-            Err(_) => {
-                return Err(format!(
-                    "codex app-server did not answer initialize within {}s",
-                    HANDSHAKE_TIMEOUT.as_secs()
-                ))
+        let failure = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(_) => Some(format!(
+                "codex app-server did not answer initialize within {}s",
+                HANDSHAKE_TIMEOUT.as_secs()
+            )),
+        };
+        // `live` stays None, so the next call starts another process. This
+        // one may be a launcher for the real one, which must go as well.
+        if let Some(failure) = failure {
+            if let Some(child) = spawned.child.as_mut() {
+                super::kill_tree(child);
             }
+            return Err(failure);
         }
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *live = Some(Live {
             rpc: rpc.clone(),
-            _child: spawned.child,
+            child: spawned.child,
         });
         Ok((rpc, generation))
     }
@@ -869,6 +865,14 @@ impl AgentBackend for CodexBackend {
             s.opts.registry.cancel_calls();
         }
     }
+
+    async fn shutdown(&self) {
+        if let Some(mut live) = self.live.lock().await.take() {
+            if let Some(c) = live.child.as_mut() {
+                super::kill_tree(c);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1026,6 +1030,35 @@ mod tests {
         };
         let (res, _) = with_timeout(async { tokio::join!(start, script) }).await;
         assert_eq!(res.unwrap(), "th1");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_handshake_and_a_quit_leave_no_process_behind() {
+        use crate::agent::tests::{assert_dies, shell_with_child};
+        let (mut refused, mut srv) = fake_process();
+        let (child, refused_pids) = shell_with_child().await;
+        refused.child = Some(child);
+        let (mut running, mut srv2) = fake_process();
+        let (child, running_pids) = shell_with_child().await;
+        running.child = Some(child);
+        let r = rig(vec![refused, running]);
+
+        let script = async {
+            let init = srv.expect("initialize").await;
+            srv.send(json!({"id": init["id"], "error": {"code": -1, "message": "no"}}))
+                .await;
+        };
+        assert!(tokio::join!(r.backend.rpc(), script).0.is_err());
+        for pid in refused_pids {
+            assert_dies(pid).await;
+        }
+
+        assert!(tokio::join!(r.backend.rpc(), srv2.handshake()).0.is_ok());
+        r.backend.shutdown().await;
+        for pid in running_pids {
+            assert_dies(pid).await;
+        }
     }
 
     #[tokio::test]

@@ -793,6 +793,8 @@ async function driveApp(browserType, engine, baseUrl) {
         { generate_profile_from_specs: { __hold: "gen-back", answer: FIXTURES.generate_profile_from_specs } },
         async () => {
           const before = (await callsOf("generate_profile_from_specs")).length;
+          const cost = page.locator('.specs-editor .spec-field:has(.spec-field-label:text-is("Cost")) input');
+          await cost.fill("31.5");
           await page.click('.editor-section button:has-text("Generate Profile")');
           await page.waitForFunction(
             (n) => window.__ipc.calls.filter((c) => c.cmd === "generate_profile_from_specs").length > n,
@@ -801,6 +803,9 @@ async function driveApp(browserType, engine, baseUrl) {
           );
           const buttons = await page.locator("button.nd-step-btn").count();
           if (buttons !== 0) throw new Error(`${buttons} step buttons while generating, expected none`);
+          if ((await cost.inputValue()) !== "31.5") throw new Error(`the editor went back to ${await cost.inputValue()} while generating`);
+          if (!(await cost.isDisabled())) throw new Error("the form can be edited while generating");
+          if (!(await page.locator('.specs-editor button:has-text("Reset")').isDisabled())) throw new Error("Reset works while generating");
           if (!(await page.locator(".fs-search-another").isDisabled())) throw new Error("Search another enabled while generating");
           if ((await page.locator(".nd-step[data-state=\"done\"] span.nd-step-btn").count()) < 1) {
             throw new Error("done steps are not plain text while generating");
@@ -811,6 +816,26 @@ async function driveApp(browserType, engine, baseUrl) {
           if ((await doneStep("Tune").count()) !== 1) throw new Error("Back is not offered once generating is over");
         }
       );
+    });
+
+    await step(run, page, "Reset after Back returns to the values from before the edits", async () => {
+      const field = (label) => page.locator(`.specs-editor .spec-field:has(.spec-field-label:text-is("${label}")) input`);
+      await doneStep("Tune").click();
+      await field("Cost").waitFor({ timeout: 5000 });
+      if ((await field("Cost").inputValue()) !== "31.5") throw new Error(`Back shows ${await field("Cost").inputValue()}, not the edit`);
+      await field("Density").fill("");
+      await page.click('.editor-section button:has-text("Generate Profile")');
+      await page.waitForSelector(".profile-preview", { timeout: 20000 });
+      await doneStep("Tune").click();
+      await field("Cost").waitFor({ timeout: 5000 });
+      if ((await field("Density").inputValue()) !== "") throw new Error("a cleared field came back filled");
+      await page.click('.specs-editor button:has-text("Reset")');
+      const cost = await field("Cost").inputValue();
+      if (cost !== "21.99") throw new Error(`Reset went to ${cost}`);
+      if ((await field("Bed Min").count()) !== 1) throw new Error("Bed Min is gone for a new preset");
+      if ((await field("Density").inputValue()) !== "1.24") throw new Error("Reset left the cleared field empty");
+      await page.click('.editor-section button:has-text("Generate Profile")');
+      await page.waitForSelector(".profile-preview", { timeout: 20000 });
     });
 
     await step(run, page, "Back is blocked while a profile is installing", async () => {
@@ -841,12 +866,87 @@ async function driveApp(browserType, engine, baseUrl) {
       await page.waitForSelector(".fs-search-hero .search-input", { timeout: 5000 });
       if ((await page.locator(".fs-specs-hero").count()) !== 0) throw new Error("specs hero still shown");
     });
+
+    await step(run, page, "a changed bed range reaches the plates filled from it, and Reset starts from a new lookup", async () => {
+      const field = (label) => page.locator(`.specs-editor .spec-field:has(.spec-field-label:text-is("${label}")) input`);
+      const sentSpecs = async () => (await callsOf("generate_profile_from_specs")).at(-1).args.specs;
+      const openEditor = async (specs) => {
+        await withFixtures({ fetch_filament_from_catalog: specs }, async () => {
+          await page.fill(".fs-search-hero .search-input", "poly");
+          await page.locator(".suggestion-item").first().click();
+          await page.waitForSelector(".filament-card-generate-btn", { timeout: 10000 });
+        });
+        await page.click(".filament-card-generate-btn");
+        await field("Cost").waitFor({ timeout: 10000 });
+      };
+      await openEditor({
+        ...FIXTURES.fetch_filament_from_catalog,
+        bed_temp_min: 45, bed_temp_max: 60,
+        hot_plate_temp: null, hot_plate_temp_initial_layer: null,
+        eng_plate_temp: 0, eng_plate_temp_initial_layer: 0,
+        cool_plate_temp: 35, cool_plate_temp_initial_layer: 40,
+        textured_plate_temp: null, textured_plate_temp_initial_layer: 65,
+      });
+      await field("Bed Min").fill("50");
+      await field("Bed Max").fill("80");
+      await field("Cost").fill("31.5");
+      const hot = () => field("Hot Plate").inputValue();
+      if ((await hot()) !== "80") throw new Error(`Hot Plate shows ${await hot()} for a bed of up to 80`);
+      await page.click('.editor-section button:has-text("Generate Profile")');
+      await page.waitForSelector(".profile-preview", { timeout: 20000 });
+      const sent = await sentSpecs();
+      const plates = [sent.hot_plate_temp, sent.hot_plate_temp_initial_layer, sent.eng_plate_temp];
+      if (String(plates) !== "80,80,0") throw new Error(`the plates went out as ${plates}`);
+      const first = [sent.cool_plate_temp_initial_layer, sent.textured_plate_temp_initial_layer];
+      if (String(first) !== "40,65") throw new Error(`the source's first layers became ${first}`);
+
+      // Back and Reset: the plates follow again, unless the user sets one.
+      await doneStep("Tune").click();
+      await field("Cost").waitFor({ timeout: 5000 });
+      // Changed and changed back without leaving the field: still the user's.
+      await field("Hot Plate").focus();
+      for (const key of ["End", "Backspace", "Backspace", "7", "5", "Backspace", "Backspace", "8", "0"]) await page.keyboard.press(key);
+      await field("Bed Max").fill("85");
+      await field("Cost").click();
+      if ((await hot()) !== "80") throw new Error(`a plate typed back to 80 became ${await hot()}`);
+      await page.click('.specs-editor button:has-text("Reset")');
+      if ((await hot()) !== "60") throw new Error(`Reset left Hot Plate at ${await hot()}`);
+      await field("Bed Max").fill("70");
+      await field("Cost").fill("31.5");
+      if ((await hot()) !== "70") throw new Error(`after Reset, Hot Plate stays at ${await hot()}`);
+      await field("Hot Plate").fill("60");
+      await page.click('.editor-section button:has-text("Generate Profile")');
+      await page.waitForSelector(".profile-preview", { timeout: 20000 });
+      if ((await sentSpecs()).hot_plate_temp !== 60) throw new Error("a plate the user set was changed");
+
+      // The next lookup answers exactly what was edited before.
+      await page.click(".fs-search-another");
+      await page.waitForSelector(".fs-search-hero .search-input", { timeout: 5000 });
+      await openEditor(sent);
+      await page.click('.specs-editor button:has-text("Reset")');
+      await field("Bed Max").fill("90");
+      await field("Cost").click();
+      if ((await hot()) !== "80") throw new Error(`the source's own Hot Plate became ${await hot()}`);
+      const cost = await field("Cost").inputValue();
+      if (cost !== "31.5") throw new Error(`Reset went back to the earlier lookup's ${cost}`);
+      await page.click(".fs-search-another");
+      await page.waitForSelector(".fs-search-hero .search-input", { timeout: 5000 });
+    });
   }
 
   // -- print analysis ------------------------------------------------------
   await step(run, page, "navigate to Print Analysis", async () => {
     await page.click('a[href="/analysis"]');
     await page.waitForSelector(".drop-zone", { timeout: 15000 });
+  });
+
+  await step(run, page, "a file that isn't a photo is refused in words", async () => {
+    await page.setInputFiles("#photo-file-input", {
+      name: "notes.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("not a photo"),
+    });
+    await page.waitForSelector('.drop-zone:has-text("Unsupported file type")', { timeout: 5000 });
   });
 
   const uploaded = await step(run, page, "choosing a photo moves to the ready state", async () => {
@@ -1115,6 +1215,223 @@ async function driveApp(browserType, engine, baseUrl) {
     const calHref = await page.locator(".pm-actions a.pm-calibrate").getAttribute("href");
     if (!calHref || !calHref.startsWith("/filament/calibrate?preset=") || calHref.includes(" ")) throw new Error(`profile Calibrate link: ${calHref}`);
     return `${title}, ${keys} field rows`;
+  });
+
+  await step(run, page, "clicking into a field and out again saves nothing", async () => {
+    const before = (await callsOf("update_profile_field")).length;
+    await page.locator("td.field-value span").first().click();
+    const input = page.locator(".field-edit-input");
+    await input.focus();
+    await input.blur();
+    await input.waitFor({ state: "detached", timeout: 3000 });
+    await page.waitForTimeout(200);
+    const after = (await callsOf("update_profile_field")).length;
+    if (after !== before) throw new Error("an unchanged field was saved");
+  });
+
+  await step(run, page, "renaming the open preset renames it in the list", async () => {
+    const [first, ...others] = FIXTURES.list_profiles;
+    const raw = JSON.parse(FIXTURES.read_profile_command.raw_json);
+    const renamed = { ...FIXTURES.read_profile_command, name: "Renamed PLA", raw_json: JSON.stringify({ ...raw, name: "Renamed PLA" }) };
+    await withFixtures(
+      { list_profiles: [{ ...first, name: "Renamed PLA" }, ...others], update_profile_field: renamed },
+      async () => {
+        await page.locator("tr:has(td.field-key)", { hasText: raw.name }).first().locator("td.field-value span").first().click();
+        await page.locator(".field-edit-input").fill("Renamed PLA");
+        await page.locator(".field-edit-input").press("Enter");
+        await page.locator(".profile-list-item", { hasText: "Renamed PLA" }).waitFor({ timeout: 5000 });
+      }
+    );
+    await page.evaluate(() => window.__emit("agent://ui", { action: "refresh", what: "profiles" }));
+    await page.locator(".profile-list-item", { hasText: "Renamed PLA" }).waitFor({ state: "detached", timeout: 5000 });
+  });
+
+  await step(run, page, "saving edited specs sends what the form opened with, and the other values as they were", async () => {
+    const specs = {
+      ...FIXTURES.extract_specs_from_profile,
+      max_volumetric_speed: 0.55,
+      filament_flow_ratio: 0.954,
+      hot_plate_temp: 60,
+      hot_plate_temp_initial_layer: 65,
+      cool_plate_temp: 35,
+      cool_plate_temp_initial_layer: 40,
+    };
+    const field = (label) => page.locator(`.specs-editor .spec-field:has(.spec-field-label:text-is("${label}")) input`);
+    await withFixtures(
+      { extract_specs_from_profile: specs, save_profile_specs: FIXTURES.read_profile_command },
+      async () => {
+        await page.click('.pm-actions button:has-text("Edit specs")');
+        await field("Cost").waitFor({ timeout: 5000 });
+        if ((await field("Flow Ratio").inputValue()) !== "0.954") throw new Error(`flow shows ${await field("Flow Ratio").inputValue()}`);
+        // These would only repeat other fields, or have no place in a preset.
+        for (const label of ["Bed Min", "Bed Max", "Max Speed"]) {
+          if ((await field(label).count()) !== 0) throw new Error(`${label} is offered for a preset that exists`);
+        }
+        await field("Cost").fill("24.5");
+        await field("Cool Plate").fill("45");
+        const before = (await callsOf("save_profile_specs")).length;
+        // Text that isn't a number is refused, not dropped.
+        await field("Flow Ratio").fill("0,98");
+        await page.click('.specs-editor button:has-text("Save Changes")');
+        await page.locator('.specs-editor .nd-state[data-kind="error"]', { hasText: '"0,98"' }).waitFor({ timeout: 5000 });
+        if ((await callsOf("save_profile_specs")).length !== before) throw new Error("saved with a flow it can't read");
+        await field("Flow Ratio").fill("0.954");
+        await page.click('.specs-editor button:has-text("Save Changes")');
+        await page.waitForFunction((n) => window.__ipc.calls.filter((c) => c.cmd === "save_profile_specs").length > n, before, { timeout: 5000 });
+        const { specs: sent, opened } = (await callsOf("save_profile_specs")).at(-1).args;
+        const near = (a, b) => Math.abs(a - b) < 1e-5;
+        if (opened.cool_plate_temp !== 35 || !near(opened.filament_flow_ratio, 0.954)) throw new Error(`opened with ${JSON.stringify(opened)}`);
+        if (!near(sent.filament_cost, 24.5)) throw new Error(`cost ${sent.filament_cost}`);
+        if (!near(sent.max_volumetric_speed, 0.55)) throw new Error(`volumetric speed rounded to ${sent.max_volumetric_speed}`);
+        if (!near(sent.filament_flow_ratio, 0.954)) throw new Error(`flow rounded to ${sent.filament_flow_ratio}`);
+        if (sent.hot_plate_temp_initial_layer !== 65) throw new Error(`the first layer's bed became ${sent.hot_plate_temp_initial_layer}`);
+        if (sent.cool_plate_temp_initial_layer !== 45) throw new Error(`a changed plate kept its first layer at ${sent.cool_plate_temp_initial_layer}`);
+        await page.waitForSelector("table.profile-fields", { timeout: 5000 });
+      }
+    );
+  });
+
+  await step(run, page, "a preset the agent changes while it is open shows its new values", async () => {
+    const path = FIXTURES.list_profiles[0].path;
+    await withFixtures(
+      { read_profile_command: { ...FIXTURES.read_profile_command, nozzle_temperature: ["231", "231"], raw_json: '{"name":"Polymaker PolyLite PLA","nozzle_temperature":["231","231"]}' } },
+      async () => {
+        await page.evaluate((p) => window.__emit("agent://ui", { action: "navigate", route: "/profiles", profile_path: p }), path);
+        await page.waitForFunction(() => document.querySelector(".pm-detail-head .nd-hero-number")?.textContent.trim() === "231°", null, { timeout: 5000 });
+      }
+    );
+    await page.evaluate(() => window.__emit("agent://ui", { action: "refresh", what: "profiles" }));
+    await page.waitForFunction(() => document.querySelector(".pm-detail-head .nd-hero-number")?.textContent.trim() === "220°", null, { timeout: 5000 });
+  });
+
+  await step(run, page, "a change by the agent waits for an open edit, then shows", async () => {
+    const path = FIXTURES.list_profiles[0].path;
+    const nozzle = () => page.locator(".pm-detail-head .nd-hero-number").textContent().then((t) => t.trim());
+    const shows = (value) =>
+      page.waitForFunction((v) => document.querySelector(".pm-detail-head .nd-hero-number")?.textContent.trim() === v, value, { timeout: 5000 });
+    // Returns once the page has asked for the open preset again.
+    const agentWrites = async () => {
+      const before = (await callsOf("read_profile_command")).length;
+      await page.evaluate((p) => window.__emit("agent://ui", { action: "navigate", route: "/profiles", profile_path: p }), path);
+      await page.waitForFunction((n) => window.__ipc.calls.filter((c) => c.cmd === "read_profile_command").length > n, before, { timeout: 5000 });
+      await page.waitForTimeout(150);
+    };
+    const changed = (temp) => ({
+      ...FIXTURES.read_profile_command,
+      nozzle_temperature: [temp, temp],
+      raw_json: JSON.stringify({ name: "Polymaker PolyLite PLA", nozzle_temperature: [temp, temp] }),
+    });
+
+    await withFixtures({ read_profile_command: changed("231"), extract_specs_from_profile: FIXTURES.extract_specs_from_profile }, async () => {
+      await page.click('.pm-actions button:has-text("Edit specs")');
+      const cost = page.locator('.specs-editor .spec-field:has(.spec-field-label:text-is("Cost")) input');
+      await cost.fill("31");
+      await agentWrites();
+      if ((await cost.inputValue()) !== "31") throw new Error("the form was redrawn");
+      await page.click('.specs-editor button:has-text("Cancel")');
+      await shows("231°");
+    });
+
+    await withFixtures({ read_profile_command: changed("232") }, async () => {
+      await page.click('.pm-actions button:has-text("Duplicate")');
+      const name = page.locator(".duplicate-input-row input");
+      await name.fill("Cop");
+      await agentWrites();
+      await page.keyboard.type("y");
+      if ((await name.inputValue()) !== "Copy") throw new Error(`typed into "${await name.inputValue()}"`);
+      if ((await nozzle()) !== "231°") throw new Error("redrawn while typing");
+      await page.keyboard.press("Escape");
+      await shows("232°");
+
+      // The same values again: nothing is redrawn.
+      await page.evaluate(() => (document.querySelector("table.profile-fields").dataset.kept = "1"));
+      await agentWrites();
+      if ((await page.locator('table.profile-fields[data-kept="1"]').count()) !== 1) throw new Error("redrawn for the same values");
+    });
+
+    // Read before a save, answered after it: the saved value stays.
+    const late = { __sequence: [{ __hold: "late-read", answer: changed("232") }, changed("245")] };
+    await withFixtures({ read_profile_command: late, update_profile_field: changed("245") }, async () => {
+      await agentWrites();
+      await page.locator("table.profile-fields tr", { hasText: "nozzle_temperature" }).locator(".field-value span").click();
+      const input = page.locator(".field-edit-input");
+      await input.fill("245, 245");
+      await input.press("Enter");
+      await shows("245°");
+      await page.evaluate(() => window.__release("late-read"));
+      await page.waitForTimeout(250);
+      if ((await nozzle()) !== "245°") throw new Error(`a late read put back ${await nozzle()}`);
+    });
+
+    // The answer to one field's save arrives while the next one is being typed.
+    const saved = { __hold: "first-save", answer: changed("246") };
+    await withFixtures({ read_profile_command: changed("246"), update_profile_field: saved }, async () => {
+      const open = (n) => page.locator("table.profile-fields .field-value span").nth(n).click();
+      const input = page.locator(".field-edit-input");
+      await open(0);
+      await input.fill("Other");
+      await input.press("Enter");
+      await open(1);
+      await input.focus();
+      await input.evaluate((el) => (el.dataset.kept = "1"));
+      await page.evaluate(() => window.__release("first-save"));
+      await page.waitForTimeout(250);
+      if ((await page.locator('.field-edit-input[data-kept="1"]').count()) !== 1) throw new Error("the field being edited was redrawn");
+      await page.keyboard.press("Escape");
+      await shows("246°");
+    });
+
+    // Opened, left and opened again: the first time's answer comes last.
+    const again = { __sequence: [{ __hold: "first-open", answer: changed("232") }, changed("247")] };
+    await withFixtures({ read_profile_command: again }, async () => {
+      const row = (n) => page.locator(".profile-list-item").nth(n).click();
+      await row(0);
+      await row(1);
+      await row(0);
+      await shows("247°");
+      await page.evaluate(() => window.__release("first-open"));
+      await page.waitForTimeout(250);
+      if ((await nozzle()) !== "247°") throw new Error(`the first opening's answer shows ${await nozzle()}`);
+    });
+
+    // The same for a save: what is on disk by now is read again.
+    const lateSave = { __hold: "late-save", answer: changed("249") };
+    await withFixtures({ read_profile_command: changed("250"), update_profile_field: lateSave }, async () => {
+      const row = (n) => page.locator(".profile-list-item").nth(n).click();
+      await page.locator("table.profile-fields .field-value span").first().click();
+      const input = page.locator(".field-edit-input");
+      await input.fill("Other");
+      await input.press("Enter");
+      await row(1);
+      await row(0);
+      await shows("250°");
+      await page.evaluate(() => window.__release("late-save"));
+      await page.waitForTimeout(250);
+      if ((await nozzle()) !== "250°") throw new Error(`an earlier opening's save shows ${await nozzle()}`);
+    });
+
+    // A form opened again isn't closed by the save of the one before.
+    const slow = { __hold: "first-form", answer: changed("248") };
+    await withFixtures({ save_profile_specs: slow }, async () => {
+      const cost = page.locator('.specs-editor .spec-field:has(.spec-field-label:text-is("Cost")) input');
+      const openForm = async () => {
+        await page.click('.pm-actions button:has-text("Edit specs")');
+        await cost.waitFor({ timeout: 5000 });
+      };
+      await openForm();
+      await cost.fill("31");
+      await page.click('.specs-editor button:has-text("Save Changes")');
+      if (!(await page.locator(".btn-edit-specs").isDisabled())) throw new Error("the form can be opened again while it saves");
+      await page.locator(".profile-list-item").nth(1).click();
+      await page.locator(".profile-list-item").nth(0).click();
+      await openForm();
+      await page.evaluate(() => window.__release("first-form"));
+      await page.waitForTimeout(250);
+      if ((await cost.count()) !== 1) throw new Error("the save closed a form opened after it");
+      await page.click('.specs-editor button:has-text("Cancel")');
+    });
+    await page.evaluate(() => window.__emit("agent://ui", { action: "refresh", what: "profiles" }));
+    await shows("220°");
   });
 
   await step(run, page, "a profile's Calibrate link carries its exact path and opens the tab on it", async () => {
@@ -3329,6 +3646,19 @@ async function driveApp(browserType, engine, baseUrl) {
     const options = await page.locator("#ai-model option").count();
     if (options === 0) throw new Error("model select rendered empty");
     return `${options} models`;
+  });
+
+  await step(run, page, "a model saved without vision doesn't read as an error", async () => {
+    const check = { text_ok: true, vision_ok: false, text_message: "Model supports text.", vision_message: "Vision check failed: no image input" };
+    const status = page.locator(".settings-page .status-text", { hasText: "vision is unavailable" });
+    await withFixtures({ validate_model: check, set_preference: null }, async () => {
+      await page.selectOption("#ai-model", { index: 1 });
+      await page.locator(".settings-page .status-text", { hasText: "Vision check failed" }).waitFor({ timeout: 5000 });
+      await page.click('button[title="Refresh model list"] + .btn-save');
+      await status.waitFor({ timeout: 5000 });
+    });
+    const classes = await status.getAttribute("class");
+    if (!classes.includes("status-success")) throw new Error(`classes "${classes}"`);
   });
 
   // One ApiKeyForm per provider, rendered only while AI filament search is on.
@@ -5812,6 +6142,11 @@ async function driveApp(browserType, engine, baseUrl) {
       request: { id: "a2", header: "Question", question: "Which printer?", options: [], allow_other: true },
     });
     await page.fill(".ag-ask .ag-other-input", "X1 Carbon");
+    // The reply still streams in above: it must not clear what was typed.
+    await emit({ kind: "message_delta", session_id: "sess-1", item_id: "m1", text: " One moment." });
+    await page.waitForFunction(() => document.querySelector(".ag-agent")?.textContent.includes("One moment."), null, { timeout: 3000 });
+    const typed = await page.inputValue(".ag-ask .ag-other-input");
+    if (typed !== "X1 Carbon") throw new Error(`the typed answer became "${typed}"`);
     await page.click(".ag-ask .ag-other-send");
     await page.waitForFunction(() => window.__ipc.calls.some((c) => c.cmd === "agent_answer" && c.args.askId === "a2"), null, { timeout: 3000 });
     const ans = (await called("agent_answer")).find((c) => c.args.askId === "a2");

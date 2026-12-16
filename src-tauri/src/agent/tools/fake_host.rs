@@ -133,6 +133,9 @@ impl ToolHost for FakeHost {
             json!({"staged_id":"stg1","profile_name":"Polymaker PLA","filename":"Polymaker PLA.json"}),
         )
     }
+    fn staged_filename(&self, _staged_id: &str) -> Option<String> {
+        Some("Polymaker PLA.json".into())
+    }
     async fn install_staged(&self, staged_id: &str, force: bool) -> Result<Value, String> {
         self.log(format!("install_staged:{staged_id}:{force}"));
         let p = self.user_dir.path().join("Polymaker PLA.json");

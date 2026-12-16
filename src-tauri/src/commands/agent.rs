@@ -78,6 +78,12 @@ impl AgentSlot {
         Self(service)
     }
 
+    pub fn shutdown(&self) {
+        if let Ok(service) = &self.0 {
+            tauri::async_runtime::block_on(service.shutdown());
+        }
+    }
+
     fn get(&self) -> Result<&Arc<AgentService>, String> {
         self.0
             .as_ref()

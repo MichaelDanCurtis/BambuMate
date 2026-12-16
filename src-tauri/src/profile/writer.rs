@@ -104,13 +104,43 @@ pub fn backup_profile(profile_path: &Path) -> Result<PathBuf> {
         .join(".backups");
     std::fs::create_dir_all(&backup_dir)?;
 
-    let backup_name = format!("{}_{}.json", stem, timestamp);
-    let backup_path = backup_dir.join(backup_name);
-
-    std::fs::copy(profile_path, &backup_path)?;
+    // Two backups can be made within a second; neither replaces the other.
+    // The later one sorts last, which is how the newest is found.
+    let mut original = std::fs::File::open(profile_path)?;
+    let mut n = 1;
+    let (backup_path, mut copy) = loop {
+        let suffix = if n == 1 {
+            String::new()
+        } else {
+            format!("_{n:04}")
+        };
+        let path = backup_dir.join(format!("{stem}_{timestamp}{suffix}.json"));
+        match std::fs::File::create_new(&path) {
+            Ok(file) => break (path, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if let Err(e) = std::io::copy(&mut original, &mut copy) {
+        let _ = std::fs::remove_file(&backup_path);
+        return Err(e.into());
+    }
 
     info!("Created backup at {:?}", backup_path);
     Ok(backup_path)
+}
+
+/// Whether the file `name` is one [`backup_profile`] made of the preset
+/// `stem`: "Red_Fast" starts like "Red" and is another preset.
+pub fn is_backup_of(stem: &str, name: &str) -> bool {
+    let rest = name.strip_prefix(stem).and_then(|n| n.strip_prefix('_'));
+    let Some(time) = rest.and_then(|n| n.strip_suffix(".json")) else {
+        return false;
+    };
+    let parts: Vec<&str> = time.split('_').collect();
+    let digits = |p: &&str| p.bytes().all(|b| b.is_ascii_digit());
+    matches!(parts.as_slice(), [day, time] | [day, time, _] if day.len() == 8 && time.len() == 6)
+        && parts.iter().all(digits)
 }
 
 /// Restore a profile from a backup file.
@@ -371,6 +401,30 @@ mod tests {
         let original = std::fs::read_to_string(&profile_path).unwrap();
         let backup = std::fs::read_to_string(&backup_path).unwrap();
         assert_eq!(original, backup);
+    }
+
+    #[test]
+    fn backups_made_at_the_same_moment_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Preset.json");
+        let mut made = Vec::new();
+        for text in ["one", "two", "three"] {
+            std::fs::write(&path, text).unwrap();
+            made.push(backup_profile(&path).unwrap());
+        }
+        let kept: Vec<_> = made
+            .iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        assert_eq!(kept, ["one", "two", "three"]);
+        assert!(made.is_sorted(), "{made:?}");
+        for backup in &made {
+            let name = backup.file_name().unwrap().to_str().unwrap();
+            assert!(is_backup_of("Preset", name), "{name}");
+            assert!(!is_backup_of("Pre", name));
+        }
+        assert!(!is_backup_of("Red", "Red_Fast_20251216_120000.json"));
+        assert!(!is_backup_of("Red", "Red_2_20251216_120000.json"));
     }
 
     #[test]

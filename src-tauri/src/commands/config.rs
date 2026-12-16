@@ -97,7 +97,7 @@ pub async fn get_feature_flags(app: AppHandle) -> Result<FeatureFlags, String> {
 /// Completing or explicitly deferring setup dismisses the wizard. Analysis
 /// readiness is reported separately and gated by `get_feature_flags`; a
 /// missing analysis key must not keep reopening setup for agent-chat users.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn check_setup_complete(app: AppHandle) -> Result<SetupStatus, String> {
     info!("Checking setup status");
     let store = app.store("preferences.json").map_err(|e| {

@@ -56,6 +56,9 @@ impl FilamentCache {
             Ok(json) => {
                 let specs: FilamentSpecs = serde_json::from_str(&json)
                     .map_err(|e| format!("Failed to deserialize cached specs: {}", e))?;
+                if !worth_keeping(&specs) {
+                    return Ok(None);
+                }
                 info!("Cache hit for '{}'", query);
                 Ok(Some(specs))
             }
@@ -65,8 +68,13 @@ impl FilamentCache {
     }
 
     /// Store specs in the cache with the given TTL in days.
-    /// Overwrites any existing entry for the same query.
+    /// Overwrites any existing entry for the same query, unless the new specs
+    /// say too little to be worth keeping.
     pub fn put(&self, query: &str, specs: &FilamentSpecs, ttl_days: i64) -> Result<(), String> {
+        if !worth_keeping(specs) {
+            info!("Not caching low-confidence specs for '{}'", query);
+            return Ok(());
+        }
         let key = normalize_query(query);
         let now = Utc::now();
         let expires = now + Duration::days(ttl_days);
@@ -95,6 +103,30 @@ impl FilamentCache {
         Ok(())
     }
 
+    /// What to answer when the user asks the AI about `name`: a good page
+    /// result or, failing that, what the AI said before. A weak page result is
+    /// what the user wants to get past.
+    pub fn get_for_ai(&self, name: &str) -> Result<Option<FilamentSpecs>, String> {
+        let by_name = self
+            .get(name)?
+            .filter(|s| s.source_url == "ai-knowledge" || s.extraction_confidence >= 0.7);
+        match by_name {
+            Some(specs) => Ok(Some(specs)),
+            None => self.get(&ai_key(name)),
+        }
+    }
+
+    /// Keeps the AI's answer beside the page result for the same name. Their
+    /// confidences can't be compared, so neither may replace the other.
+    pub fn put_ai_answer(
+        &self,
+        name: &str,
+        specs: &FilamentSpecs,
+        ttl_days: i64,
+    ) -> Result<(), String> {
+        self.put(&ai_key(name), specs, ttl_days)
+    }
+
     /// Delete all expired entries from the cache.
     /// Returns the number of deleted rows.
     pub fn clear_expired(&self) -> Result<usize, String> {
@@ -112,6 +144,18 @@ impl FilamentCache {
     }
 }
 
+/// Below this confidence a result is a failed lookup rather than an answer.
+/// Keeping it would hide the filament from every later search for a month.
+///
+/// Two scales meet here. The AI is told to answer 0.0 when it found nothing
+/// and at least 0.3 otherwise; `html_extractor` adds up what it found, and a
+/// nozzle temperature alone is 0.15.
+const MIN_CACHED_CONFIDENCE: f32 = 0.1;
+
+fn worth_keeping(specs: &FilamentSpecs) -> bool {
+    specs.extraction_confidence >= MIN_CACHED_CONFIDENCE
+}
+
 /// Normalize a query key: lowercase, trim whitespace, collapse multiple spaces.
 fn normalize_query(query: &str) -> String {
     query
@@ -120,6 +164,11 @@ fn normalize_query(query: &str) -> String {
         .split_whitespace()
         .collect::<Vec<&str>>()
         .join(" ")
+}
+
+/// The cache entry for the AI's own answer about `name`.
+fn ai_key(name: &str) -> String {
+    format!("ai-knowledge: {name}")
 }
 
 #[cfg(test)]
@@ -302,10 +351,66 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_lookup_is_neither_stored_nor_returned() {
+        let dir = TempDir::new().unwrap();
+        let cache = FilamentCache::new(&dir.path().join("cache.db")).unwrap();
+        let mut empty = make_test_specs("Empty");
+        empty.extraction_confidence = 0.0;
+
+        // Read from a page without AI, which scores low even when it worked.
+        let page = "<p>Nozzle Temperature: 200-230\u{b0}C, Bed: 55-65\u{b0}C</p>";
+        let read = crate::scraper::html_extractor::extract(page, "Page PLA");
+        cache.put("Page PLA", &read, 30).unwrap();
+        let kept = cache
+            .get("Page PLA")
+            .unwrap()
+            .expect("a real answer is kept");
+        assert_eq!(kept.nozzle_temp_min, Some(200));
+        let nothing = crate::scraper::html_extractor::extract("<p>Sold out</p>", "Gone PLA");
+        cache.put("Gone PLA", &nothing, 30).unwrap();
+        assert!(cache.get("Gone PLA").unwrap().is_none());
+
+        cache.put("PLA", &make_test_specs("Good"), 30).unwrap();
+        cache.put("pla", &empty, 30).unwrap();
+        assert_eq!(cache.get("PLA").unwrap().unwrap().serial, "Good");
+
+        // A row an earlier version stored is ignored too.
+        cache
+            .conn
+            .execute(
+                "UPDATE filament_cache SET specs_json = ?1",
+                params![serde_json::to_string(&empty).unwrap()],
+            )
+            .unwrap();
+        assert!(cache.get("PLA").unwrap().is_none());
+    }
+
+    #[test]
     fn test_normalize_query() {
         assert_eq!(normalize_query("  Hello  World  "), "hello world");
         assert_eq!(normalize_query("UPPER"), "upper");
         assert_eq!(normalize_query("  spaces  "), "spaces");
         assert_eq!(normalize_query("Polymaker  PLA   Pro"), "polymaker pla pro");
+    }
+
+    #[test]
+    fn a_page_result_and_the_ais_answer_are_both_kept() {
+        let dir = TempDir::new().unwrap();
+        let cache = FilamentCache::new(&dir.path().join("cache.db")).unwrap();
+        let answer = |name: &str, confidence: f32| {
+            let mut specs = make_test_specs(name);
+            specs.extraction_confidence = confidence;
+            specs
+        };
+        let asked = || cache.get_for_ai("PLA").unwrap().map(|s| s.serial);
+        cache.put("PLA", &answer("Page", 0.5), 30).unwrap();
+        assert_eq!(asked(), None, "a weak page result");
+        cache
+            .put_ai_answer("pla", &answer("Guess", 0.6), 30)
+            .unwrap();
+        assert_eq!(cache.get("PLA").unwrap().unwrap().serial, "Page");
+        assert_eq!(asked().as_deref(), Some("Guess"));
+        cache.put("PLA", &answer("Good page", 0.7), 30).unwrap();
+        assert_eq!(asked().as_deref(), Some("Good page"));
     }
 }

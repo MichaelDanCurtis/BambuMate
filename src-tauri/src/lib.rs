@@ -341,6 +341,10 @@ pub fn run() {
                 use tauri::Manager;
                 // No Bambu Studio CLI may outlive BambuMate.
                 commands::slicer::stop(app);
+                // Nor an agent CLI: it would finish its turn unattended.
+                if let Some(slot) = app.try_state::<commands::agent::AgentSlot>() {
+                    slot.shutdown();
+                }
                 // Send the printer an MQTT DISCONNECT so it frees the
                 // connection slot now rather than at keep-alive timeout.
                 if let Some(service) = app.try_state::<printer::service::PrinterService>() {

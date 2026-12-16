@@ -101,6 +101,8 @@ pub trait ToolHost: Send + Sync {
         base_profile_path: Option<String>,
     ) -> Result<Value, String>;
     /// Installs a staged profile; returns JSON with `installed_path`.
+    /// The file name a staged profile will be installed under.
+    fn staged_filename(&self, staged_id: &str) -> Option<String>;
     async fn install_staged(&self, staged_id: &str, force: bool) -> Result<Value, String>;
     async fn run_analysis(
         &self,
@@ -248,6 +250,11 @@ impl ToolRegistry {
             .unwrap()
             .created
             .insert(path.to_path_buf());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn was_created(&self, path: &Path) -> bool {
+        self.scope.lock().unwrap().created.contains(path)
     }
 
     /// Enforces the risky-write rules from the spec. Asks the user when needed.

@@ -18,6 +18,16 @@ use super::http_client::ScraperHttpClient;
 /// Catalog TTL in days - how often to refresh from SpoolScout.
 const CATALOG_TTL_DAYS: i64 = 7;
 
+/// How soon to crawl again when some brands could not be read.
+const PARTIAL_TTL_DAYS: i64 = 1;
+
+/// What one crawl of SpoolScout read.
+pub struct FetchedCatalog {
+    pub entries: Vec<CatalogEntry>,
+    /// Brands whose page could not be read this time.
+    pub failed_brands: Vec<String>,
+}
+
 /// A single filament entry in the catalog.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CatalogEntry {
@@ -99,20 +109,33 @@ impl FilamentCatalog {
         Ok(count as usize)
     }
 
-    /// Clear and repopulate the catalog.
+    /// Replace the catalog with a crawl's entries. Brands the crawl could not
+    /// read keep the entries they had, and the next crawl comes a day later
+    /// instead of a week. A crawl that read nothing changes nothing.
     ///
     /// All writes run inside a single transaction so ~200 inserts amount to
     /// one fsync instead of 200 (roughly 5–20× speed-up on rotational disks)
     /// and readers never observe a half-populated catalog if a refresh is
     /// interrupted.
-    pub fn refresh(&self, entries: &[CatalogEntry]) -> Result<(), String> {
+    pub fn refresh(
+        &self,
+        entries: &[CatalogEntry],
+        failed_brands: &[String],
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Err("The filament catalog could not be read from SpoolScout.".to_string());
+        }
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(|e| format!("Failed to begin transaction: {}", e))?;
 
-        tx.execute("DELETE FROM catalog", [])
-            .map_err(|e| format!("Failed to clear catalog: {}", e))?;
+        let failed = serde_json::to_string(failed_brands).map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM catalog WHERE brand NOT IN (SELECT value FROM json_each(?1))",
+            params![failed],
+        )
+        .map_err(|e| format!("Failed to clear catalog: {}", e))?;
 
         {
             let mut stmt = tx
@@ -143,9 +166,14 @@ impl FilamentCatalog {
         }
 
         // Update last refresh timestamp inside the same transaction
+        let refreshed_at = if failed_brands.is_empty() {
+            Utc::now()
+        } else {
+            Utc::now() - Duration::days(CATALOG_TTL_DAYS - PARTIAL_TTL_DAYS)
+        };
         tx.execute(
             "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('last_refresh', ?1)",
-            params![Utc::now().to_rfc3339()],
+            params![refreshed_at.to_rfc3339()],
         )
         .map_err(|e| format!("Failed to update refresh timestamp: {}", e))?;
 
@@ -369,8 +397,9 @@ fn compute_match_score(query_words: &[&str], search_text: &str) -> f32 {
 }
 
 /// Fetch the catalog from SpoolScout.
-pub async fn fetch_catalog(http_client: &ScraperHttpClient) -> Result<Vec<CatalogEntry>, String> {
+pub async fn fetch_catalog(http_client: &ScraperHttpClient) -> Result<FetchedCatalog, String> {
     let mut all_entries = Vec::new();
+    let mut failed_brands = Vec::new();
 
     // Step 1: Get list of brands
     info!("Fetching SpoolScout brand list...");
@@ -393,10 +422,12 @@ pub async fn fetch_catalog(http_client: &ScraperHttpClient) -> Result<Vec<Catalo
                 }
                 Err(e) => {
                     warn!("Failed to parse filaments for {}: {}", brand_name, e);
+                    failed_brands.push(brand_name.clone());
                 }
             },
             Err(e) => {
                 warn!("Failed to fetch brand page for {}: {}", brand_name, e);
+                failed_brands.push(brand_name.clone());
             }
         }
 
@@ -405,10 +436,14 @@ pub async fn fetch_catalog(http_client: &ScraperHttpClient) -> Result<Vec<Catalo
     }
 
     info!(
-        "Catalog fetch complete: {} total entries",
-        all_entries.len()
+        "Catalog fetch complete: {} total entries, {} brands not read",
+        all_entries.len(),
+        failed_brands.len()
     );
-    Ok(all_entries)
+    Ok(FetchedCatalog {
+        entries: all_entries,
+        failed_brands,
+    })
 }
 
 /// Parse the brand list from /data-sheets/ page.
@@ -654,7 +689,7 @@ mod tests {
             })
             .collect();
 
-        catalog.refresh(&batch_a).unwrap();
+        catalog.refresh(&batch_a, &[]).unwrap();
         assert_eq!(catalog.count().unwrap(), 50);
 
         // Second refresh replaces (not appends).
@@ -667,7 +702,7 @@ mod tests {
                 full_url: format!("https://example.com/b/{}", i),
             })
             .collect();
-        catalog.refresh(&batch_b).unwrap();
+        catalog.refresh(&batch_b, &[]).unwrap();
         assert_eq!(catalog.count().unwrap(), 10);
 
         // last_refresh timestamp is written in the same transaction.
@@ -683,6 +718,44 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_crawl_keeps_the_brands_it_could_not_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog = FilamentCatalog::new(&temp.path().join("catalog.db")).unwrap();
+        let e = |brand: &str, name: &str| CatalogEntry {
+            brand: brand.to_string(),
+            name: name.to_string(),
+            material: "PLA".to_string(),
+            url_slug: name.to_lowercase(),
+            full_url: format!("https://example.com/{brand}/{name}"),
+        };
+        let names = || -> Vec<String> {
+            let all = catalog.all().unwrap();
+            all.into_iter().map(|x| x.name).collect()
+        };
+        catalog
+            .refresh(&[e("Acme", "Old"), e("Sunlu", "Kept")], &[])
+            .unwrap();
+
+        catalog
+            .refresh(&[e("Acme", "New")], &["Sunlu".to_string()])
+            .unwrap();
+        assert_eq!(names(), ["New", "Kept"]);
+        // Fresh for now, but due again well before a full crawl would be.
+        assert!(!catalog.needs_refresh().unwrap());
+        let stamp: String = catalog
+            .conn
+            .query_row("SELECT value FROM catalog_meta", [], |row| row.get(0))
+            .unwrap();
+        let age =
+            Utc::now().signed_duration_since(chrono::DateTime::parse_from_rfc3339(&stamp).unwrap());
+        assert_eq!(age.num_days(), CATALOG_TTL_DAYS - PARTIAL_TTL_DAYS);
+
+        // Offline: nothing was read, so nothing changes.
+        assert!(catalog.refresh(&[], &["Acme".to_string()]).is_err());
+        assert_eq!(names(), ["New", "Kept"]);
+    }
+
+    #[test]
     fn all_lists_every_entry_by_brand_then_name() {
         let temp = tempfile::tempdir().unwrap();
         let catalog = FilamentCatalog::new(&temp.path().join("catalog.db")).unwrap();
@@ -695,7 +768,10 @@ mod tests {
             full_url: format!("https://example.com/{}/{}", brand, name),
         };
         catalog
-            .refresh(&[e("Sunlu", "PLA"), e("acme", "Zeta"), e("Acme", "Alpha")])
+            .refresh(
+                &[e("Sunlu", "PLA"), e("acme", "Zeta"), e("Acme", "Alpha")],
+                &[],
+            )
             .unwrap();
         let got: Vec<(String, String)> = catalog
             .all()
@@ -725,7 +801,10 @@ mod tests {
             full_url: format!("https://example.com/{slug}"),
         };
         catalog
-            .refresh(&[e("Bravo", "b"), e("  alpha", "a2"), e("Alpha", "a1")])
+            .refresh(
+                &[e("Bravo", "b"), e("  alpha", "a2"), e("Alpha", "a1")],
+                &[],
+            )
             .unwrap();
         let got: Vec<String> = catalog
             .all()

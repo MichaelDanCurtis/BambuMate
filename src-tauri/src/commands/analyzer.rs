@@ -20,7 +20,9 @@ use tracing::{info, warn};
 use crate::analyzer::{analyze_image, DefectReport};
 use crate::history::{AppliedChange, RefinementHistory, SessionDetail};
 use crate::mapper::{default_rules, Conflict, RuleEngine};
-use crate::profile::FilamentProfile;
+use crate::profile::generator::{decimal, with_first_value};
+use crate::profile::inheritance::resolve_with_includes;
+use crate::profile::{BambuPaths, FilamentProfile, ProfileRegistry};
 use crate::scraper::types::MaterialType;
 
 /// Request payload for print analysis.
@@ -140,7 +142,10 @@ pub async fn analyze_print(
 
     // Load profile for current values (or use defaults)
     let (current_values, material_type) = if let Some(ref profile_path) = request.profile_path {
-        load_profile_context(profile_path)?
+        let path = profile_path.clone();
+        tokio::task::spawn_blocking(move || load_profile_context(&path))
+            .await
+            .map_err(|e| format!("preset join error: {}", e))??
     } else {
         let material = request
             .material_type
@@ -196,12 +201,6 @@ pub async fn analyze_print(
         .profile_path
         .clone()
         .unwrap_or_else(|| "no_profile".to_string());
-    // Store image only if profile was provided (for profile-specific history)
-    let image_for_history: Option<String> = if request.profile_path.is_some() {
-        Some(request.image_base64.clone())
-    } else {
-        None
-    };
 
     let session_id: Option<i64> = tokio::task::spawn_blocking(move || -> Option<i64> {
         let history = match RefinementHistory::new(&db_path) {
@@ -211,11 +210,9 @@ pub async fn analyze_print(
                 return None;
             }
         };
-        match history.record_analysis(
-            &profile_for_history,
-            image_for_history.as_deref(),
-            &analysis_json,
-        ) {
+        // The photo isn't stored: nothing reads it back, and each one added
+        // megabytes to the database.
+        match history.record_analysis(&profile_for_history, None, &analysis_json) {
             Ok(id) => {
                 info!("Recorded analysis session {}", id);
                 Some(id)
@@ -283,30 +280,20 @@ pub async fn apply_recommendations(
         .map_err(|e| format!("Failed to create backup: {}", e))?;
 
     // 4. Load current profile
-    let profile = crate::profile::reader::read_profile(profile_path)
-        .map_err(|e| format!("Failed to read profile: {}", e))?;
+    let path = profile_path.to_path_buf();
+    let (mut modified, read) = tokio::task::spawn_blocking(move || {
+        load_as_read(&path).map_err(|e| format!("Failed to read profile: {}", e))
+    })
+    .await
+    .map_err(|e| format!("preset join error: {}", e))??;
 
     // 5. Apply selected recommendations
-    let mut data = profile.raw().clone();
-    let mut changes: Vec<AppliedChange> = Vec::new();
-
-    for rec in &analysis.recommendations {
-        if !request.selected_parameters.contains(&rec.parameter) {
-            continue;
-        }
-
-        // Format value for Bambu Studio (string in array)
-        let formatted = format_value_for_profile(rec.recommended_value, &rec.parameter);
-        data.insert(rec.parameter.clone(), serde_json::json!([formatted]));
-
-        changes.push(AppliedChange {
-            parameter: rec.parameter.clone(),
-            old_value: rec.current_value,
-            new_value: rec.recommended_value,
-        });
-    }
-
-    let modified = FilamentProfile::from_map(data);
+    let changes = apply_selected(
+        &mut modified,
+        &read,
+        &analysis.recommendations,
+        &request.selected_parameters,
+    )?;
 
     // 6. Write modified profile atomically and mark it for upload
     let outcome = crate::profile::sync::write_profile_edit(&modified, profile_path)
@@ -359,8 +346,9 @@ fn format_value_for_profile(value: f32, parameter: &str) -> String {
         "filament_retraction_length" => format!("{:.1}", value),
         // Speed: integers
         "filament_retraction_speed" => format!("{:.0}", value),
-        // Flow/pressure: 2 decimals
-        "filament_flow_ratio" | "pressure_advance" => format!("{:.2}", value),
+        // Flow/pressure: up to 3 decimals, as a calibrated value has. Two
+        // turned 0.954 into 0.95.
+        "filament_flow_ratio" | "pressure_advance" => decimal(value),
         _ => format!("{}", value),
     }
 }
@@ -378,19 +366,7 @@ pub(crate) fn get_ai_settings(app: &tauri::AppHandle) -> Result<(String, String,
         .and_then(|v| v.as_str().map(|s| s.to_string()))
         .unwrap_or_else(|| "claude".to_string());
 
-    // Get model preference (default based on provider)
-    let default_model = match provider.as_str() {
-        "claude" => "claude-sonnet-4-20250514",
-        "openai" => "gpt-4o",
-        "kimi" => "moonshot-v1-128k",
-        "openrouter" => "anthropic/claude-sonnet-4",
-        "local" => "default",
-        _ => "claude-sonnet-4-20250514",
-    };
-    let model = store
-        .get("ai_model")
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| default_model.to_string());
+    let model = crate::commands::scraper::get_ai_model(app)?;
 
     // Local provider passes the server URL as the "api_key"
     if provider == "local" {
@@ -433,6 +409,7 @@ fn load_profile_context(profile_path: &str) -> Result<(HashMap<String, f32>, Str
     // Read the profile
     let profile = crate::profile::reader::read_profile(path)
         .map_err(|e| format!("Failed to load profile: {}", e))?;
+    let profile = as_read(&profile);
 
     // Extract current values for key parameters
     let current_values = extract_profile_values(&profile);
@@ -441,6 +418,108 @@ fn load_profile_context(profile_path: &str) -> Result<(HashMap<String, f32>, Str
     let material_type = detect_material_type(&profile);
 
     Ok((current_values, material_type))
+}
+
+fn own_fields(profile: &FilamentProfile) -> FilamentProfile {
+    FilamentProfile::from_map(profile.raw().clone())
+}
+
+/// The preset as Bambu Studio reads it: what its file leaves out, or sets to
+/// "nil", comes from its parent. When the parents can't be read, the file
+/// alone, so a value it lacks is unknown.
+fn as_read(profile: &FilamentProfile) -> FilamentProfile {
+    if profile
+        .inherits()
+        .is_none_or(|parent| parent.trim().is_empty())
+    {
+        return own_fields(profile);
+    }
+    let registry = BambuPaths::detect().and_then(|paths| {
+        let mut registry = ProfileRegistry::discover_system_profiles(&paths.system_filament_dir())?;
+        if let Some(dir) = paths.user_filament_dir() {
+            registry.discover_user_profiles(&dir)?;
+        }
+        Ok(registry)
+    });
+    match registry {
+        Ok(registry) => as_read_with(profile, &registry),
+        Err(e) => {
+            tracing::warn!("reading the preset without its parents: {e}");
+            own_fields(profile)
+        }
+    }
+}
+
+/// The preset at `path`, and the same preset as Bambu Studio reads it.
+/// Reading the parents takes a while: if the preset changes meanwhile, it
+/// starts again, so that both are the same version.
+pub(crate) fn load_as_read(path: &Path) -> anyhow::Result<(FilamentProfile, FilamentProfile)> {
+    let mut profile = crate::profile::reader::read_profile(path)?;
+    let mut tries = 0;
+    loop {
+        let read = as_read(&profile);
+        let now = crate::profile::reader::read_profile(path)?;
+        if now.raw() == profile.raw() {
+            return Ok((profile, read));
+        }
+        tries += 1;
+        anyhow::ensure!(tries < 5, "the preset keeps changing; try again");
+        profile = now;
+    }
+}
+
+fn as_read_with(profile: &FilamentProfile, registry: &ProfileRegistry) -> FilamentProfile {
+    match resolve_with_includes(profile, registry) {
+        Ok(resolved) => FilamentProfile::from_map(resolved.config),
+        Err(e) => {
+            tracing::warn!("reading the preset without its parents: {e:?}");
+            own_fields(profile)
+        }
+    }
+}
+
+/// Puts the selected recommendations into `profile`'s own fields, and returns
+/// what changed. `read` is the same preset as Bambu Studio reads it.
+///
+/// Several rules can ask to change one setting. The most important one is
+/// applied; of two equally important ones, the larger change, as a severe
+/// defect matches both its mild and its severe rule.
+fn apply_selected(
+    profile: &mut FilamentProfile,
+    read: &FilamentProfile,
+    recommendations: &[RecommendationDisplay],
+    selected: &[String],
+) -> Result<Vec<AppliedChange>, String> {
+    let step = |rec: &RecommendationDisplay| (rec.recommended_value - rec.current_value).abs();
+    let mut chosen: Vec<&RecommendationDisplay> = Vec::new();
+    for rec in recommendations {
+        if !selected.contains(&rec.parameter) {
+            continue;
+        }
+        match chosen.iter_mut().find(|c| c.parameter == rec.parameter) {
+            None => chosen.push(rec),
+            Some(best) => {
+                if rec.priority < best.priority
+                    || (rec.priority == best.priority && step(rec) > step(best))
+                {
+                    *best = rec;
+                }
+            }
+        }
+    }
+    let mut changes: Vec<AppliedChange> = Vec::new();
+    for rec in chosen {
+        let new = format_value_for_profile(rec.recommended_value, &rec.parameter);
+        let value = with_first_value(profile, read, read, &rec.parameter, &new)?
+            .unwrap_or_else(|| serde_json::json!([new]));
+        profile.raw_mut().insert(rec.parameter.clone(), value);
+        changes.push(AppliedChange {
+            parameter: rec.parameter.clone(),
+            old_value: rec.current_value,
+            new_value: rec.recommended_value,
+        });
+    }
+    Ok(changes)
 }
 
 /// Extract relevant parameter values from a profile.
@@ -612,14 +691,82 @@ fn format_change(current: f32, recommended: f32, unit: &str) -> String {
     } else if unit == "mm" {
         format!("{:.1} -> {:.1}{}", current, recommended, unit)
     } else {
-        // Generic with 2 decimal places
-        format!("{:.2} -> {:.2}", current, recommended)
+        // As it will be written
+        format!("{} -> {}", decimal(current), decimal(recommended))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_values_keep_three_decimals() {
+        for (value, text) in [(0.954, "0.954"), (0.95, "0.95"), (1.0, "1")] {
+            assert_eq!(format_value_for_profile(value, "filament_flow_ratio"), text);
+        }
+        assert_eq!(format_value_for_profile(0.04, "pressure_advance"), "0.04");
+    }
+
+    fn advice(parameter: &str, from: f32, to: f32) -> RecommendationDisplay {
+        RecommendationDisplay {
+            defect: "stringing".into(),
+            parameter: parameter.into(),
+            parameter_label: parameter.into(),
+            current_value: from,
+            recommended_value: to,
+            change_display: String::new(),
+            unit: String::new(),
+            priority: 1,
+            rationale: String::new(),
+            was_clamped: false,
+        }
+    }
+
+    #[test]
+    fn advice_starts_from_the_value_bambu_studio_reads() {
+        use serde_json::json;
+        let preset =
+            |v: serde_json::Value| FilamentProfile::from_map(v.as_object().unwrap().clone());
+        let mut registry = ProfileRegistry::new();
+        registry.insert(preset(json!({
+            "name": "Parent", "from": "system",
+            "filament_extruder_variant": ["Direct Drive Standard", "Direct Drive High Flow"],
+            "nozzle_temperature": ["245", "255"],
+            "fan_max_speed": ["80"],
+        })));
+        let mut mine = preset(json!({
+            "name": "Mine", "from": "User", "inherits": "Parent",
+            "filament_retraction_length": ["nil", "nil"],
+        }));
+        let read = as_read_with(&mine, &registry);
+        let values = extract_profile_values(&read);
+        assert_eq!(values.get("nozzle_temperature"), Some(&245.0));
+        assert_eq!(
+            values.get("filament_retraction_length"),
+            None,
+            "the printer's own value isn't known"
+        );
+
+        // The high-flow value stays the parent's, and nothing else is written.
+        let recs = [
+            advice("nozzle_temperature", 245.0, 243.0),
+            advice("nozzle_temperature", 245.0, 242.0),
+            RecommendationDisplay {
+                priority: 2,
+                ..advice("nozzle_temperature", 245.0, 260.0)
+            },
+            advice("fan_max_speed", 80.0, 90.0),
+        ];
+        let changes =
+            apply_selected(&mut mine, &read, &recs, &["nozzle_temperature".into()]).unwrap();
+        assert_eq!(changes.len(), 1, "one change per setting");
+        assert_eq!(mine.raw()["nozzle_temperature"], json!(["242", "nil"]));
+        assert!(mine.raw().get("fan_max_speed").is_none());
+
+        let orphan = preset(json!({"name": "Orphan", "inherits": "Gone"}));
+        assert!(extract_profile_values(&as_read_with(&orphan, &registry)).is_empty());
+    }
 
     #[test]
     fn test_parameter_display_info() {
@@ -636,7 +783,8 @@ mod tests {
     fn test_format_change() {
         assert_eq!(format_change(215.0, 210.0, "C"), "215 -> 210C");
         assert_eq!(format_change(0.8, 1.2, "mm"), "0.8 -> 1.2mm");
-        assert_eq!(format_change(1.0, 0.95, ""), "1.00 -> 0.95");
+        assert_eq!(format_change(1.0, 0.95, ""), "1 -> 0.95");
+        assert_eq!(format_change(0.954, 0.969, ""), "0.954 -> 0.969");
     }
 
     #[test]

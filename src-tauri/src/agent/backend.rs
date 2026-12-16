@@ -50,4 +50,7 @@ pub trait AgentBackend: Send + Sync {
     ) -> Result<String, String>;
     async fn interrupt(&self, session_id: &str) -> Result<(), String>;
     async fn end_session(&self, session_id: &str);
+    /// Stops every process this backend started: the app is quitting, and an
+    /// agent left running would finish its turn unattended.
+    async fn shutdown(&self);
 }

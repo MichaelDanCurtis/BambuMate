@@ -21,11 +21,8 @@ fn expected_profile_filename(
     serial: &str,
     target_printer: &str,
 ) -> String {
-    if serial.is_empty() {
-        format!("{} {} @{}.json", brand, material, target_printer)
-    } else {
-        format!("{} {} {} @{}.json", brand, material, serial, target_printer)
-    }
+    let name = generator::preset_name(brand, material, serial, target_printer);
+    format!("{}.json", generator::preset_file_stem(&name))
 }
 
 /// A single entry in the batch generation results.

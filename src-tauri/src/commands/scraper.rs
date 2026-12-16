@@ -33,7 +33,8 @@ pub(crate) fn use_ai_for_filament(app: &tauri::AppHandle) -> bool {
         .unwrap_or(true)
 }
 
-/// Get the configured AI model from preferences, defaulting to "claude-sonnet-4-20250514".
+/// The configured AI model, or the provider's recommended one when none was
+/// chosen (the setup wizard can save a provider alone).
 pub(crate) fn get_ai_model(app: &tauri::AppHandle) -> Result<String, String> {
     let store = app.store("preferences.json").map_err(|e| {
         warn!("Failed to open preferences store: {}", e);
@@ -42,8 +43,11 @@ pub(crate) fn get_ai_model(app: &tauri::AppHandle) -> Result<String, String> {
     let model = store
         .get("ai_model")
         .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| "claude-sonnet-4-20250514".to_string());
-    Ok(model)
+        .filter(|s| !s.trim().is_empty());
+    match model {
+        Some(model) => Ok(model),
+        None => Ok(crate::model_catalog::default_model(&get_ai_provider(app)?)),
+    }
 }
 
 /// Get the API key from the system keychain for the given provider.
@@ -216,8 +220,9 @@ pub async fn extract_specs_from_url(
     .await?;
     specs.source_url = url.clone();
 
-    // If HTML extraction got low confidence, fall back to text extraction
-    if specs.extraction_confidence < 0.3 {
+    // If HTML extraction got low confidence, fall back to text extraction,
+    // unless all of the text was just sent.
+    if specs.extraction_confidence < 0.3 && !crate::scraper::prompts::all_text_was_sent(&html) {
         info!(
             "HTML extraction got low confidence ({:.2}), trying text extraction fallback",
             specs.extraction_confidence
@@ -294,18 +299,32 @@ pub async fn get_catalog_status(app: tauri::AppHandle) -> Result<CatalogStatus, 
 pub async fn refresh_catalog(app: tauri::AppHandle) -> Result<CatalogStatus, String> {
     info!("refresh_catalog called - fetching from SpoolScout");
 
+    // One crawl at a time: it takes half a minute, and reopening the page
+    // would start another. A call that had to wait takes the first one's result.
+    static REFRESHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _refreshing = match REFRESHING.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            let guard = REFRESHING.lock().await;
+            let status = get_catalog_status(app.clone()).await?;
+            if status.entry_count > 0 && !status.needs_refresh {
+                return Ok(status);
+            }
+            guard
+        }
+    };
+
     let db_path = get_catalog_path(&app)?;
     let http_client = ScraperHttpClient::shared();
 
     // Fetch catalog entries from SpoolScout
-    let entries = crate::scraper::catalog::fetch_catalog(http_client).await?;
+    let fetched = crate::scraper::catalog::fetch_catalog(http_client).await?;
 
     // Store in database
-    let entry_count = entries.len();
-    tokio::task::spawn_blocking(move || {
+    let entry_count = tokio::task::spawn_blocking(move || {
         let catalog = FilamentCatalog::new(&db_path)?;
-        catalog.refresh(&entries)?;
-        Ok::<_, String>(())
+        catalog.refresh(&fetched.entries, &fetched.failed_brands)?;
+        catalog.count()
     })
     .await
     .map_err(|e| format!("Catalog refresh task panicked: {}", e))??;
@@ -362,7 +381,7 @@ pub async fn generate_specs_from_ai(
 
     let cached = tokio::task::spawn_blocking(move || {
         let cache = crate::scraper::cache::FilamentCache::new(&db_path_clone)?;
-        cache.get(&cache_key_clone)
+        cache.get_for_ai(&cache_key_clone)
     })
     .await
     .map_err(|e| format!("Cache task panicked: {}", e))?;
@@ -386,7 +405,7 @@ pub async fn generate_specs_from_ai(
     let store_specs = specs.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if let Ok(cache) = crate::scraper::cache::FilamentCache::new(&db_path) {
-            let _ = cache.put(&store_key, &store_specs, 30);
+            let _ = cache.put_ai_answer(&store_key, &store_specs, 30);
         }
     })
     .await;
