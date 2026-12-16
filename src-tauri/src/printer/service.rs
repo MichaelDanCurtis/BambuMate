@@ -403,6 +403,9 @@ struct Live {
     /// The running client's parameters; `None` once stopped.
     key: Option<ConnKey>,
     connection: ConnectionState,
+    /// A full report has arrived since the connection last changed, so
+    /// `state` is at least as new as anything a test could read.
+    heard_full: bool,
     merger: ReportMerger,
     state: Option<PrinterState>,
     model: Option<String>,
@@ -426,6 +429,7 @@ impl Live {
             config: None,
             key: None,
             connection: ConnectionState::Disconnected,
+            heard_full: false,
             merger: ReportMerger::default(),
             state: None,
             model: None,
@@ -454,6 +458,7 @@ impl Live {
     /// counts nothing as watched until the job is reported again.
     fn set_connection(&mut self, state: ConnectionState) {
         self.connection = state;
+        self.heard_full = false;
         if let Some(link) = self.journal.as_mut() {
             link.unwatch();
         }
@@ -761,15 +766,19 @@ impl PrinterService {
     /// Takes the full report Test connection read from printer `serial`.
     /// The test used up the printer's `pushall`, so the live connection
     /// can't ask for a full report for minutes. When this printer is the
-    /// configured one, its state becomes this report, which is newer than
-    /// any full report the live connection had; otherwise it is kept for
-    /// the connection a save would start. The print journal isn't told: it
+    /// configured one, its state becomes this report, unless the live
+    /// connection has a full report of its own, which its later updates keep
+    /// newer than this one; for another printer it is kept for the
+    /// connection a save would start. The print journal isn't told: it
     /// records what the live connection hears, though that is read on top of
     /// this report.
     pub fn keep_tested_report(&self, serial: &str, report: Vec<u8>) {
         {
             let mut live = self.inner.live.lock().unwrap();
             if live.config.as_ref().is_some_and(|c| c.serial == serial) {
+                if live.heard_full {
+                    return;
+                }
                 live.show_tested(&report);
                 drop(live);
                 self.mark_dirty();
@@ -1272,6 +1281,7 @@ impl PrinterService {
                     }
                     Ok(Report::Status { print, full }) => {
                         let state = live.merger.apply(&print, full);
+                        live.heard_full |= full;
                         live.watch_journal(&state, Fresh::of(&print));
                         let has_errors = !state.hms.is_empty() || state.print_error.is_some();
                         live.state = Some(state);
@@ -2004,9 +2014,27 @@ mod tests {
 
         let mut now: serde_json::Value = serde_json::from_str(H2D_FULL).unwrap();
         now["print"]["mc_percent"] = 64.into();
-        svc.keep_tested_report(SERIAL, now.to_string().into_bytes());
+        let tested = now.to_string().into_bytes();
+        svc.keep_tested_report(SERIAL, tested.clone());
         assert_eq!(percent(), Some(64));
         // Nothing is left over to undo a later report.
+        assert!(svc.take_tested_report(SERIAL).is_none());
+
+        // Back again: what it heard before the outage is still old news.
+        let report = |body: &str| ClientEvent::Report(body.as_bytes().to_vec());
+        svc.handle_event(generation, report(H2D_DELTA_PROGRESS));
+        svc.handle_event(
+            generation,
+            ClientEvent::Connection(ConnectionState::Connected),
+        );
+        svc.keep_tested_report(SERIAL, tested.clone());
+        assert_eq!(percent(), Some(64));
+
+        // Once it has its own full report, its updates are the newer ones.
+        svc.handle_event(generation, report(H2D_FULL));
+        svc.handle_event(generation, report(H2D_DELTA_PROGRESS));
+        svc.keep_tested_report(SERIAL, tested);
+        assert_eq!(percent(), Some(7));
         assert!(svc.take_tested_report(SERIAL).is_none());
     }
 
