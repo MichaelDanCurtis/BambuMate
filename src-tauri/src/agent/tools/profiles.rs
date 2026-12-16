@@ -501,6 +501,16 @@ mod tests {
         });
         answer_next(&mut rx, &reg, "Yes").await;
         assert!(await_timeout(t).await.ok);
+        // Another preset's backup, whose name sorts after this one's.
+        let other = h
+            .user_dir
+            .path()
+            .join(".backups/My PLA_Fast_20991231_235959.json");
+        fs::write(
+            other,
+            r#"{"name":"My PLA_Fast","nozzle_temperature":["250"]}"#,
+        )
+        .unwrap();
         let out = reg.call("bm_rollback", json!({"path":"My PLA.json"})).await;
         assert!(out.ok, "{}", out.summary());
         let body = fs::read_to_string(h.user_dir.path().join("My PLA.json")).unwrap();

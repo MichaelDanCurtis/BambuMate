@@ -859,8 +859,9 @@ fn in_field_shape(
     };
     let whole = is_whole_number_key(key);
     // What may be saved; a value from before may be anything.
-    // A list of plain numbers stays one.
-    let percent = !old.iter().any(|v| is_number(v) && !v.ends_with('%'));
+    // A list of plain numbers stays one, except where Bambu Studio takes both.
+    let percent = key.starts_with("filament_scarf_")
+        || !old.iter().any(|v| is_number(v) && !v.ends_with('%'));
     let fan_speed = whole && key.contains("fan") && key.ends_with("_speed");
     let usable = |p: &str| -> Option<String> {
         let p = p.trim();
@@ -1990,6 +1991,11 @@ mod tests {
         let min_speed = keep_field_shape("slow_down_min_speed", None, json!(["12", "nil"]));
         assert!(min_speed.is_err());
         assert!(keep_field_shape("filament_density", Some(&fan), json!("1.2%")).is_err());
+        let gap = json!(["0.1"]);
+        assert_eq!(
+            keep_field_shape("filament_scarf_gap", Some(&gap), json!("10%")),
+            Ok(json!(["10%"]))
+        );
         let unset = json!(["nil", "nil"]);
         assert_eq!(
             keep_field_shape("filament_retract_before_wipe", Some(&unset), json!("70%")),

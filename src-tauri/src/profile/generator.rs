@@ -136,7 +136,13 @@ pub(crate) fn decimal(value: f32) -> String {
 /// Whether Bambu Studio accepts "nil" for this field of a preset. Where it
 /// doesn't, "nil" makes it drop the whole preset.
 pub(crate) fn may_be_nil(key: &str) -> bool {
-    merges_by_variant(key) && key != "slow_down_min_speed"
+    const NEVER: &[&str] = &[
+        "filament_extruder_id",
+        "filament_extruder_variant",
+        "slow_down_min_speed",
+        "volumetric_speed_coefficients",
+    ];
+    merges_by_variant(key) && !NEVER.contains(&key)
 }
 
 /// The list to write when a field's value becomes `new`. A preset can hold
