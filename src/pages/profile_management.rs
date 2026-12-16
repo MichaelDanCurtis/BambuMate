@@ -414,7 +414,8 @@ pub fn ProfileManagementPage() -> impl IntoView {
                             <div class="profile-list-panel">
                                 <For
                                     each=move || filtered_profiles()
-                                    key=|p| p.path.clone()
+                                    // A row is drawn once per key: the shown fields are part of it.
+                                    key=|p| (p.path.clone(), p.name.clone(), p.filament_type.clone())
                                     children=move |p| {
                                         let path = p.path.clone();
                                         let path_click = path.clone();

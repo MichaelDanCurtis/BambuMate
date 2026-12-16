@@ -402,7 +402,11 @@ pub fn FilamentSearchPage() -> impl IntoView {
         if is_generating.get_untracked() {
             return;
         }
-        set_generate_results.set(vec![]);
+        // Setting it redraws the editor, which would put back the values from
+        // before the edits while the profiles are made.
+        if !generate_results.with_untracked(Vec::is_empty) {
+            set_generate_results.set(vec![]);
+        }
         set_install_results.set(vec![]);
         set_pending_installs.set(vec![]);
         set_tuning_notes.set(vec![]);

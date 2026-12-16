@@ -30,6 +30,13 @@ pub struct GenerateRequest {
     pub ai_tune_per_nozzle: bool,
 }
 
+/// `value` with up to three decimals and no trailing zeros. A preset's 0.954
+/// flow or 0.5 mm³/s must come back from the form as it went in.
+fn decimal(value: f32) -> String {
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 #[component]
 pub fn SpecsEditor(
     specs: FilamentSpecs,
@@ -167,24 +174,12 @@ pub fn SpecsEditor(
     );
 
     // Speed/Flow signals
-    let (max_volumetric_speed, set_max_volumetric_speed) = signal(
-        specs
-            .max_volumetric_speed
-            .map(|v| format!("{:.1}", v))
-            .unwrap_or_default(),
-    );
-    let (filament_flow_ratio, set_filament_flow_ratio) = signal(
-        specs
-            .filament_flow_ratio
-            .map(|v| format!("{:.2}", v))
-            .unwrap_or_default(),
-    );
-    let (pressure_advance, set_pressure_advance) = signal(
-        specs
-            .pressure_advance
-            .map(|v| format!("{:.3}", v))
-            .unwrap_or_default(),
-    );
+    let (max_volumetric_speed, set_max_volumetric_speed) =
+        signal(specs.max_volumetric_speed.map(decimal).unwrap_or_default());
+    let (filament_flow_ratio, set_filament_flow_ratio) =
+        signal(specs.filament_flow_ratio.map(decimal).unwrap_or_default());
+    let (pressure_advance, set_pressure_advance) =
+        signal(specs.pressure_advance.map(decimal).unwrap_or_default());
     let (max_speed_mm_s, set_max_speed_mm_s) = signal(
         specs
             .max_speed_mm_s
@@ -240,7 +235,7 @@ pub fn SpecsEditor(
     let (retraction_distance_mm, set_retraction_distance_mm) = signal(
         specs
             .retraction_distance_mm
-            .map(|v| format!("{:.1}", v))
+            .map(decimal)
             .unwrap_or_default(),
     );
     let (retraction_speed_mm_s, set_retraction_speed_mm_s) = signal(
@@ -257,24 +252,11 @@ pub fn SpecsEditor(
     );
 
     // Physical signals
-    let (density_g_cm3, set_density_g_cm3) = signal(
-        specs
-            .density_g_cm3
-            .map(|v| format!("{:.2}", v))
-            .unwrap_or_default(),
-    );
-    let (diameter_mm, set_diameter_mm) = signal(
-        specs
-            .diameter_mm
-            .map(|v| format!("{:.2}", v))
-            .unwrap_or_default(),
-    );
-    let (filament_cost, set_filament_cost) = signal(
-        specs
-            .filament_cost
-            .map(|v| format!("{:.2}", v))
-            .unwrap_or_default(),
-    );
+    let (density_g_cm3, set_density_g_cm3) =
+        signal(specs.density_g_cm3.map(decimal).unwrap_or_default());
+    let (diameter_mm, set_diameter_mm) = signal(specs.diameter_mm.map(decimal).unwrap_or_default());
+    let (filament_cost, set_filament_cost) =
+        signal(specs.filament_cost.map(decimal).unwrap_or_default());
     let (temperature_vitrification, set_temperature_vitrification) = signal(
         specs
             .temperature_vitrification
@@ -310,21 +292,9 @@ pub fn SpecsEditor(
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
         );
-        set_max_volumetric_speed.set(
-            o.max_volumetric_speed
-                .map(|v| format!("{:.1}", v))
-                .unwrap_or_default(),
-        );
-        set_filament_flow_ratio.set(
-            o.filament_flow_ratio
-                .map(|v| format!("{:.2}", v))
-                .unwrap_or_default(),
-        );
-        set_pressure_advance.set(
-            o.pressure_advance
-                .map(|v| format!("{:.3}", v))
-                .unwrap_or_default(),
-        );
+        set_max_volumetric_speed.set(o.max_volumetric_speed.map(decimal).unwrap_or_default());
+        set_filament_flow_ratio.set(o.filament_flow_ratio.map(decimal).unwrap_or_default());
+        set_pressure_advance.set(o.pressure_advance.map(decimal).unwrap_or_default());
         set_max_speed_mm_s.set(o.max_speed_mm_s.map(|v| v.to_string()).unwrap_or_default());
         set_fan_min_speed.set(o.fan_min_speed.map(|v| v.to_string()).unwrap_or_default());
         set_fan_max_speed.set(o.fan_max_speed.map(|v| v.to_string()).unwrap_or_default());
@@ -353,11 +323,7 @@ pub fn SpecsEditor(
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
         );
-        set_retraction_distance_mm.set(
-            o.retraction_distance_mm
-                .map(|v| format!("{:.1}", v))
-                .unwrap_or_default(),
-        );
+        set_retraction_distance_mm.set(o.retraction_distance_mm.map(decimal).unwrap_or_default());
         set_retraction_speed_mm_s.set(
             o.retraction_speed_mm_s
                 .map(|v| v.to_string())
@@ -368,21 +334,9 @@ pub fn SpecsEditor(
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
         );
-        set_density_g_cm3.set(
-            o.density_g_cm3
-                .map(|v| format!("{:.2}", v))
-                .unwrap_or_default(),
-        );
-        set_diameter_mm.set(
-            o.diameter_mm
-                .map(|v| format!("{:.2}", v))
-                .unwrap_or_default(),
-        );
-        set_filament_cost.set(
-            o.filament_cost
-                .map(|v| format!("{:.2}", v))
-                .unwrap_or_default(),
-        );
+        set_density_g_cm3.set(o.density_g_cm3.map(decimal).unwrap_or_default());
+        set_diameter_mm.set(o.diameter_mm.map(decimal).unwrap_or_default());
+        set_filament_cost.set(o.filament_cost.map(decimal).unwrap_or_default());
         set_temperature_vitrification.set(
             o.temperature_vitrification
                 .map(|v| v.to_string())
@@ -408,6 +362,17 @@ pub fn SpecsEditor(
         let parse_u8 = |s: &str| -> Option<u8> { s.trim().parse().ok() };
         let parse_f32 = |s: &str| -> Option<f32> { s.trim().parse().ok() };
 
+        // The form has one field per plate. In a preset that exists, the first
+        // layer keeps its own temperature unless that field was changed.
+        let first_layer = |now: Option<u16>, was: Option<u16>, was_first: Option<u16>| {
+            if !show_printer && now == was {
+                was_first
+            } else {
+                now
+            }
+        };
+        let was = &specs_for_generate;
+
         edited.nozzle_temp_min = parse_u16(&nozzle_temp_min.get());
         edited.nozzle_temp_max = parse_u16(&nozzle_temp_max.get());
         edited.bed_temp_min = parse_u16(&bed_temp_min.get());
@@ -416,13 +381,29 @@ pub fn SpecsEditor(
         edited.nozzle_temperature_initial_layer =
             parse_u16(&nozzle_temperature_initial_layer.get());
         edited.hot_plate_temp = parse_u16(&hot_plate_temp.get());
-        edited.hot_plate_temp_initial_layer = edited.hot_plate_temp;
+        edited.hot_plate_temp_initial_layer = first_layer(
+            edited.hot_plate_temp,
+            was.hot_plate_temp,
+            was.hot_plate_temp_initial_layer,
+        );
         edited.cool_plate_temp = parse_u16(&cool_plate_temp.get());
-        edited.cool_plate_temp_initial_layer = edited.cool_plate_temp;
+        edited.cool_plate_temp_initial_layer = first_layer(
+            edited.cool_plate_temp,
+            was.cool_plate_temp,
+            was.cool_plate_temp_initial_layer,
+        );
         edited.eng_plate_temp = parse_u16(&eng_plate_temp.get());
-        edited.eng_plate_temp_initial_layer = edited.eng_plate_temp;
+        edited.eng_plate_temp_initial_layer = first_layer(
+            edited.eng_plate_temp,
+            was.eng_plate_temp,
+            was.eng_plate_temp_initial_layer,
+        );
         edited.textured_plate_temp = parse_u16(&textured_plate_temp.get());
-        edited.textured_plate_temp_initial_layer = edited.textured_plate_temp;
+        edited.textured_plate_temp_initial_layer = first_layer(
+            edited.textured_plate_temp,
+            was.textured_plate_temp,
+            was.textured_plate_temp_initial_layer,
+        );
         edited.max_volumetric_speed = parse_f32(&max_volumetric_speed.get());
         edited.filament_flow_ratio = parse_f32(&filament_flow_ratio.get());
         edited.pressure_advance = parse_f32(&pressure_advance.get());
@@ -724,5 +705,18 @@ fn spec_input(
                 }}
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decimal;
+
+    #[test]
+    fn a_value_survives_the_form() {
+        for (value, text) in [(0.954, "0.954"), (0.5, "0.5"), (11.5, "11.5"), (20.0, "20")] {
+            assert_eq!(decimal(value), text);
+            assert_eq!(text.parse::<f32>().unwrap(), value);
+        }
     }
 }

@@ -781,7 +781,8 @@ pub fn SettingsPage() -> impl IntoView {
                     <Show when=move || model_status.get().is_some()>
                         <span class={move || {
                             let msg = model_status.get().unwrap_or_default().to_lowercase();
-                            if msg.contains("failed") {
+                            // A saved text-only model says why vision "failed".
+                            if msg.contains("failed") && !msg.starts_with("saved") {
                                 "status-text status-error"
                             } else if model_checking.get() {
                                 "status-text"

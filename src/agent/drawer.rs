@@ -62,13 +62,24 @@ pub fn AgentEvents() -> impl IntoView {
 
     bridge::listen::<AgentEvent>("agent://event", move |ev| chat.update(|c| c.apply(&ev)));
     let navigate = use_navigate();
+    let changed = move || {
+        if let Some(r) = refresh {
+            r.0.update(|n| *n += 1);
+        }
+    };
     bridge::listen::<UiCommand>("agent://ui", move |cmd| match cmd {
-        UiCommand::Navigate { route, .. } => navigate(&route, Default::default()),
-        UiCommand::Refresh { .. } => {
-            if let Some(r) = refresh {
-                r.0.update(|n| *n += 1);
+        UiCommand::Navigate {
+            route,
+            profile_path,
+        } => {
+            navigate(&route, Default::default());
+            // The agent wrote that profile. Going to the page that is already
+            // open redraws nothing, so say its content changed.
+            if profile_path.is_some() {
+                changed();
             }
         }
+        UiCommand::Refresh { .. } => changed(),
     });
 
     let _keys = window_event_listener(leptos::ev::keydown, move |e| {

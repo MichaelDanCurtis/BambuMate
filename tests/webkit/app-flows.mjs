@@ -793,6 +793,8 @@ async function driveApp(browserType, engine, baseUrl) {
         { generate_profile_from_specs: { __hold: "gen-back", answer: FIXTURES.generate_profile_from_specs } },
         async () => {
           const before = (await callsOf("generate_profile_from_specs")).length;
+          const cost = page.locator('.specs-editor .spec-field:has(.spec-field-label:text-is("Cost")) input');
+          await cost.fill("31.5");
           await page.click('.editor-section button:has-text("Generate Profile")');
           await page.waitForFunction(
             (n) => window.__ipc.calls.filter((c) => c.cmd === "generate_profile_from_specs").length > n,
@@ -801,6 +803,7 @@ async function driveApp(browserType, engine, baseUrl) {
           );
           const buttons = await page.locator("button.nd-step-btn").count();
           if (buttons !== 0) throw new Error(`${buttons} step buttons while generating, expected none`);
+          if ((await cost.inputValue()) !== "31.5") throw new Error(`the editor went back to ${await cost.inputValue()} while generating`);
           if (!(await page.locator(".fs-search-another").isDisabled())) throw new Error("Search another enabled while generating");
           if ((await page.locator(".nd-step[data-state=\"done\"] span.nd-step-btn").count()) < 1) {
             throw new Error("done steps are not plain text while generating");
@@ -1136,6 +1139,53 @@ async function driveApp(browserType, engine, baseUrl) {
     await page.waitForTimeout(200);
     const after = (await callsOf("update_profile_field")).length;
     if (after !== before) throw new Error("an unchanged field was saved");
+  });
+
+  await step(run, page, "saving edited specs sends the other values back as they were", async () => {
+    const specs = {
+      ...FIXTURES.extract_specs_from_profile,
+      max_volumetric_speed: 0.55,
+      filament_flow_ratio: 0.954,
+      hot_plate_temp: 60,
+      hot_plate_temp_initial_layer: 65,
+      cool_plate_temp: 35,
+      cool_plate_temp_initial_layer: 40,
+    };
+    const field = (label) => page.locator(`.specs-editor .spec-field:has(.spec-field-label:text-is("${label}")) input`);
+    await withFixtures(
+      { extract_specs_from_profile: specs, save_profile_specs: FIXTURES.read_profile_command },
+      async () => {
+        await page.click('.pm-actions button:has-text("Edit specs")');
+        await field("Cost").waitFor({ timeout: 5000 });
+        if ((await field("Flow Ratio").inputValue()) !== "0.954") throw new Error(`flow shows ${await field("Flow Ratio").inputValue()}`);
+        await field("Cost").fill("24.5");
+        await field("Cool Plate").fill("45");
+        const before = (await callsOf("save_profile_specs")).length;
+        await page.click('.specs-editor button:has-text("Save Changes")');
+        await page.waitForFunction((n) => window.__ipc.calls.filter((c) => c.cmd === "save_profile_specs").length > n, before, { timeout: 5000 });
+        const sent = (await callsOf("save_profile_specs")).at(-1).args.specs;
+        const near = (a, b) => Math.abs(a - b) < 1e-5;
+        if (!near(sent.filament_cost, 24.5)) throw new Error(`cost ${sent.filament_cost}`);
+        if (!near(sent.max_volumetric_speed, 0.55)) throw new Error(`volumetric speed rounded to ${sent.max_volumetric_speed}`);
+        if (!near(sent.filament_flow_ratio, 0.954)) throw new Error(`flow rounded to ${sent.filament_flow_ratio}`);
+        if (sent.hot_plate_temp_initial_layer !== 65) throw new Error(`the first layer's bed became ${sent.hot_plate_temp_initial_layer}`);
+        if (sent.cool_plate_temp_initial_layer !== 45) throw new Error(`a changed plate kept its first layer at ${sent.cool_plate_temp_initial_layer}`);
+        await page.waitForSelector("table.profile-fields", { timeout: 5000 });
+      }
+    );
+  });
+
+  await step(run, page, "a preset the agent changes while it is open shows its new values", async () => {
+    const path = FIXTURES.list_profiles[0].path;
+    await withFixtures(
+      { read_profile_command: { ...FIXTURES.read_profile_command, nozzle_temperature: ["231", "231"], raw_json: '{"name":"Polymaker PolyLite PLA","nozzle_temperature":["231","231"]}' } },
+      async () => {
+        await page.evaluate((p) => window.__emit("agent://ui", { action: "navigate", route: "/profiles", profile_path: p }), path);
+        await page.waitForFunction(() => document.querySelector(".pm-detail-head .nd-hero-number")?.textContent.trim() === "231°", null, { timeout: 5000 });
+      }
+    );
+    await page.evaluate(() => window.__emit("agent://ui", { action: "refresh", what: "profiles" }));
+    await page.waitForFunction(() => document.querySelector(".pm-detail-head .nd-hero-number")?.textContent.trim() === "220°", null, { timeout: 5000 });
   });
 
   await step(run, page, "a profile's Calibrate link carries its exact path and opens the tab on it", async () => {
@@ -3350,6 +3400,19 @@ async function driveApp(browserType, engine, baseUrl) {
     const options = await page.locator("#ai-model option").count();
     if (options === 0) throw new Error("model select rendered empty");
     return `${options} models`;
+  });
+
+  await step(run, page, "a model saved without vision doesn't read as an error", async () => {
+    const check = { text_ok: true, vision_ok: false, text_message: "Model supports text.", vision_message: "Vision check failed: no image input" };
+    const status = page.locator(".settings-page .status-text", { hasText: "vision is unavailable" });
+    await withFixtures({ validate_model: check, set_preference: null }, async () => {
+      await page.selectOption("#ai-model", { index: 1 });
+      await page.locator(".settings-page .status-text", { hasText: "Vision check failed" }).waitFor({ timeout: 5000 });
+      await page.click('button[title="Refresh model list"] + .btn-save');
+      await status.waitFor({ timeout: 5000 });
+    });
+    const classes = await status.getAttribute("class");
+    if (!classes.includes("status-success")) throw new Error(`classes "${classes}"`);
   });
 
   // One ApiKeyForm per provider, rendered only while AI filament search is on.
