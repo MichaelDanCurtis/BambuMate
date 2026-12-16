@@ -277,7 +277,9 @@ fn page_for_prompt(html: &str) -> String {
     // A menu can be long while the specs are still in a script.
     let has_specs = TEMPERATURE.is_match(text) || TEMPERATURE.is_match(&data);
     if text.trim().len() < MIN_PAGE_TEXT || !has_specs {
-        let shown = format!("{data}\n{}", text.trim());
+        // A menu doesn't take the room for the HTML.
+        let text = crate::str_utils::safe_prefix(text.trim(), (PAGE_LIMIT - data.len()) / 2);
+        let shown = format!("{data}\n{text}");
         let start = crate::str_utils::safe_prefix(html, PAGE_LIMIT.saturating_sub(shown.len()));
         format!("PAGE TEXT:\n{shown}\n\nSTART OF THE PAGE'S HTML:\n{start}")
     } else if data.is_empty() {
@@ -914,6 +916,13 @@ mod tests {
         let menu = format!("<p>{}</p></head>", "Shop all filaments. ".repeat(60));
         let prompt = page_for_prompt(&scripted.replace("</head>", &menu));
         assert!(prompt.contains("Shop all") && prompt.contains("temp:210"));
+        let long_menu = format!("<p>{}</p></head>", "Shop all filaments. ".repeat(5_000));
+        let prompt = page_for_prompt(&format!(
+            "<script>data={{temp:210}}</script>{}",
+            scripted.replace("</head>", &long_menu)
+        ));
+        assert!(prompt.contains("Shop all") && prompt.contains("temp:210"));
+        assert!(prompt.len() <= PAGE_LIMIT + 100);
 
         // However much text a page has, the prompt stays bounded.
         let wordy = format!("<body><p>{}</p></body>", "wörds ".repeat(50_000));
