@@ -116,12 +116,16 @@ pub fn ProfileManagementPage() -> impl IntoView {
         let Some(path) = selected_path.get_untracked() else {
             return;
         };
+        let before = selected_detail.get_untracked();
         spawn_local(async move {
             let answer = commands::read_profile(&path).await;
             if !still_open(&path) {
                 return;
             }
-            if editing.try_get_untracked().unwrap_or(true) {
+            // The panel changed meanwhile (a save answered): this read may be
+            // older than what it shows, so read again.
+            let changed = selected_detail.with_untracked(|shown| *shown != before);
+            if changed || editing.try_get_untracked().unwrap_or(true) {
                 missed_refresh.try_set(true);
                 return;
             }

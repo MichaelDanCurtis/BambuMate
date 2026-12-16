@@ -31,10 +31,10 @@ pub struct GenerateRequest {
     pub ai_tune_per_nozzle: bool,
 }
 
-/// `value` with up to three decimals and no trailing zeros. A preset's 0.954
+/// `value` with up to four decimals and no trailing zeros. A preset's 0.954
 /// flow or 0.5 mm³/s must come back from the form as it went in.
 fn decimal(value: f32) -> String {
-    let text = format!("{value:.3}");
+    let text = format!("{value:.4}");
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
@@ -51,7 +51,7 @@ pub fn SpecsEditor(
     /// to values they already edited. Those are shown exactly as they left them.
     #[prop(optional_no_strip)]
     reset_to: Option<FilamentSpecs>,
-    /// The action is running: it can't be started again or left.
+    /// The action is running: the form can't be changed, left or started again.
     #[prop(into, default = false.into())]
     busy: Signal<bool>,
 ) -> impl IntoView {
@@ -397,24 +397,27 @@ pub fn SpecsEditor(
         edited.nozzle_temperature_initial_layer =
             parse_u16(&nozzle_temperature_initial_layer.get());
         edited.hot_plate_temp = parse_u16(&hot_plate_temp.get());
+        edited.cool_plate_temp = parse_u16(&cool_plate_temp.get());
+        edited.eng_plate_temp = parse_u16(&eng_plate_temp.get());
+        edited.textured_plate_temp = parse_u16(&textured_plate_temp.get());
+        if show_printer {
+            plates_follow_bed_range(&mut edited, was);
+        }
         edited.hot_plate_temp_initial_layer = first_layer(
             edited.hot_plate_temp,
             was.hot_plate_temp,
             was.hot_plate_temp_initial_layer,
         );
-        edited.cool_plate_temp = parse_u16(&cool_plate_temp.get());
         edited.cool_plate_temp_initial_layer = first_layer(
             edited.cool_plate_temp,
             was.cool_plate_temp,
             was.cool_plate_temp_initial_layer,
         );
-        edited.eng_plate_temp = parse_u16(&eng_plate_temp.get());
         edited.eng_plate_temp_initial_layer = first_layer(
             edited.eng_plate_temp,
             was.eng_plate_temp,
             was.eng_plate_temp_initial_layer,
         );
-        edited.textured_plate_temp = parse_u16(&textured_plate_temp.get());
         edited.textured_plate_temp_initial_layer = first_layer(
             edited.textured_plate_temp,
             was.textured_plate_temp,
@@ -463,7 +466,7 @@ pub fn SpecsEditor(
     };
 
     view! {
-        <div class="specs-editor">
+        <fieldset class="specs-editor" disabled=move || busy.get()>
             <h3 class="specs-editor-title">"Edit Specifications"</h3>
             <p class="specs-editor-subtitle">
                 "Review and adjust values before generating the profile. Hover "
@@ -685,19 +688,56 @@ pub fn SpecsEditor(
 
             // Actions
             <div class="specs-editor-actions">
-                <button class="btn btn-secondary" disabled=move || busy.get()
-                    on:click=move |_| on_cancel.run(())>
+                <button class="btn btn-secondary" on:click=move |_| on_cancel.run(())>
                     {cancel_label}
                 </button>
                 <button class="btn btn-secondary" on:click=do_reset>
                     "Reset"
                 </button>
-                <button class="btn btn-primary" disabled=move || busy.get() on:click=do_generate>
+                <button class="btn btn-primary" on:click=do_generate>
                     {action_label}
                 </button>
             </div>
-        </div>
+        </fieldset>
     }
+}
+
+/// Carries a changed bed range over to the plates the form had filled from it
+/// (see `fill_derived_defaults`) and the user left alone. A plate with a
+/// temperature of its own stays, and so does one at 0, which the filament
+/// can't go on.
+fn plates_follow_bed_range(edited: &mut FilamentSpecs, was: &FilamentSpecs) {
+    let less_5 = |t: Option<u16>| t.map(|t| t.saturating_sub(5));
+    let (min, max) = (edited.bed_temp_min, edited.bed_temp_max);
+    let follow = |plate: &mut Option<u16>, old: Option<u16>, from: Option<u16>, to: Option<u16>| {
+        if *plate == old && old == from && old != Some(0) && to.is_some() {
+            *plate = to;
+        }
+    };
+    follow(
+        &mut edited.hot_plate_temp,
+        was.hot_plate_temp,
+        was.bed_temp_max,
+        max,
+    );
+    follow(
+        &mut edited.eng_plate_temp,
+        was.eng_plate_temp,
+        was.bed_temp_max,
+        max,
+    );
+    follow(
+        &mut edited.cool_plate_temp,
+        was.cool_plate_temp,
+        was.bed_temp_min,
+        min,
+    );
+    follow(
+        &mut edited.textured_plate_temp,
+        was.textured_plate_temp,
+        less_5(was.bed_temp_min),
+        less_5(min),
+    );
 }
 
 /// The number in a field, or `None` when it is empty. Text that can't be used
@@ -775,7 +815,38 @@ fn spec_input(
 
 #[cfg(test)]
 mod tests {
-    use super::{decimal, read_spec};
+    use super::{decimal, plates_follow_bed_range, read_spec};
+    use crate::commands::FilamentSpecs;
+
+    #[test]
+    fn plates_filled_from_the_bed_range_follow_it() {
+        let specs = |range: (u16, u16), plates: [u16; 4]| -> FilamentSpecs {
+            serde_json::from_value(serde_json::json!({
+                "serial": "", "brand": "Acme", "material": "PLA",
+                "source_url": "", "extraction_confidence": 1.0,
+                "bed_temp_min": range.0, "bed_temp_max": range.1,
+                "hot_plate_temp": plates[0], "eng_plate_temp": plates[1],
+                "cool_plate_temp": plates[2], "textured_plate_temp": plates[3],
+            }))
+            .unwrap()
+        };
+        let follow = |was: [u16; 4], now: [u16; 4]| {
+            let mut edited = specs((50, 80), now);
+            plates_follow_bed_range(&mut edited, &specs((45, 60), was));
+            [
+                edited.hot_plate_temp,
+                edited.eng_plate_temp,
+                edited.cool_plate_temp,
+                edited.textured_plate_temp,
+            ]
+            .map(Option::unwrap)
+        };
+        let filled = [60, 60, 45, 40];
+        assert_eq!(follow(filled, filled), [80, 80, 50, 45]);
+        // Typed by the user, at 0, or never from the range.
+        assert_eq!(follow(filled, [65, 60, 45, 40]), [65, 80, 50, 45]);
+        assert_eq!(follow([60, 55, 0, 40], [60, 55, 0, 40]), [80, 55, 0, 45]);
+    }
 
     #[test]
     fn text_that_cannot_be_used_is_not_an_empty_field() {

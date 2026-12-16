@@ -804,6 +804,8 @@ async function driveApp(browserType, engine, baseUrl) {
           const buttons = await page.locator("button.nd-step-btn").count();
           if (buttons !== 0) throw new Error(`${buttons} step buttons while generating, expected none`);
           if ((await cost.inputValue()) !== "31.5") throw new Error(`the editor went back to ${await cost.inputValue()} while generating`);
+          if (!(await cost.isDisabled())) throw new Error("the form can be edited while generating");
+          if (!(await page.locator('.specs-editor button:has-text("Reset")').isDisabled())) throw new Error("Reset works while generating");
           if (!(await page.locator(".fs-search-another").isDisabled())) throw new Error("Search another enabled while generating");
           if ((await page.locator(".nd-step[data-state=\"done\"] span.nd-step-btn").count()) < 1) {
             throw new Error("done steps are not plain text while generating");
@@ -863,6 +865,43 @@ async function driveApp(browserType, engine, baseUrl) {
       await page.click(".fs-search-another");
       await page.waitForSelector(".fs-search-hero .search-input", { timeout: 5000 });
       if ((await page.locator(".fs-specs-hero").count()) !== 0) throw new Error("specs hero still shown");
+    });
+
+    await step(run, page, "a changed bed range reaches the plates filled from it, and Reset starts from a new lookup", async () => {
+      const field = (label) => page.locator(`.specs-editor .spec-field:has(.spec-field-label:text-is("${label}")) input`);
+      const sentSpecs = async () => (await callsOf("generate_profile_from_specs")).at(-1).args.specs;
+      const openEditor = async (specs) => {
+        await withFixtures({ fetch_filament_from_catalog: specs }, async () => {
+          await page.fill(".fs-search-hero .search-input", "poly");
+          await page.locator(".suggestion-item").first().click();
+          await page.waitForSelector(".filament-card-generate-btn", { timeout: 10000 });
+        });
+        await page.click(".filament-card-generate-btn");
+        await field("Cost").waitFor({ timeout: 10000 });
+      };
+      await openEditor({
+        ...FIXTURES.fetch_filament_from_catalog,
+        bed_temp_min: 45, bed_temp_max: 60,
+        hot_plate_temp: null, hot_plate_temp_initial_layer: null,
+        eng_plate_temp: 0, eng_plate_temp_initial_layer: 0,
+      });
+      await field("Bed Max").fill("80");
+      await field("Cost").fill("31.5");
+      await page.click('.editor-section button:has-text("Generate Profile")');
+      await page.waitForSelector(".profile-preview", { timeout: 20000 });
+      const sent = await sentSpecs();
+      const plates = [sent.hot_plate_temp, sent.hot_plate_temp_initial_layer, sent.eng_plate_temp];
+      if (String(plates) !== "80,80,0") throw new Error(`the plates went out as ${plates}`);
+
+      // The next lookup answers exactly what was edited before.
+      await page.click(".fs-search-another");
+      await page.waitForSelector(".fs-search-hero .search-input", { timeout: 5000 });
+      await openEditor(sent);
+      await page.click('.specs-editor button:has-text("Reset")');
+      const cost = await field("Cost").inputValue();
+      if (cost !== "31.5") throw new Error(`Reset went back to the earlier lookup's ${cost}`);
+      await page.click(".fs-search-another");
+      await page.waitForSelector(".fs-search-hero .search-input", { timeout: 5000 });
     });
   }
 
@@ -1279,6 +1318,20 @@ async function driveApp(browserType, engine, baseUrl) {
       await page.evaluate(() => (document.querySelector("table.profile-fields").dataset.kept = "1"));
       await agentWrites();
       if ((await page.locator('table.profile-fields[data-kept="1"]').count()) !== 1) throw new Error("redrawn for the same values");
+    });
+
+    // Read before a save, answered after it: the saved value stays.
+    const late = { __sequence: [{ __hold: "late-read", answer: changed("232") }, changed("245")] };
+    await withFixtures({ read_profile_command: late, update_profile_field: changed("245") }, async () => {
+      await agentWrites();
+      await page.locator("table.profile-fields tr", { hasText: "nozzle_temperature" }).locator(".field-value span").click();
+      const input = page.locator(".field-edit-input");
+      await input.fill("245, 245");
+      await input.press("Enter");
+      await shows("245°");
+      await page.evaluate(() => window.__release("late-read"));
+      await page.waitForTimeout(250);
+      if ((await nozzle()) !== "245°") throw new Error(`a late read put back ${await nozzle()}`);
     });
     await page.evaluate(() => window.__emit("agent://ui", { action: "refresh", what: "profiles" }));
     await shows("220°");

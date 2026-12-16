@@ -142,6 +142,8 @@ pub fn FilamentSearchPage() -> impl IntoView {
                 set_specs_from_merge.set(false);
                 return;
             }
+            // New specs, not the edited ones: Reset starts over.
+            edited_from.set_value(None);
             let material = s.material.clone();
             set_is_searching_base.set(true);
             set_base_profile_matches.set(vec![]);
