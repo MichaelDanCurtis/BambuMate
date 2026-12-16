@@ -56,6 +56,9 @@ impl FilamentCache {
             Ok(json) => {
                 let specs: FilamentSpecs = serde_json::from_str(&json)
                     .map_err(|e| format!("Failed to deserialize cached specs: {}", e))?;
+                if !worth_keeping(&specs) {
+                    return Ok(None);
+                }
                 info!("Cache hit for '{}'", query);
                 Ok(Some(specs))
             }
@@ -65,8 +68,13 @@ impl FilamentCache {
     }
 
     /// Store specs in the cache with the given TTL in days.
-    /// Overwrites any existing entry for the same query.
+    /// Overwrites any existing entry for the same query, unless the new specs
+    /// say too little to be worth keeping.
     pub fn put(&self, query: &str, specs: &FilamentSpecs, ttl_days: i64) -> Result<(), String> {
+        if !worth_keeping(specs) {
+            info!("Not caching low-confidence specs for '{}'", query);
+            return Ok(());
+        }
         let key = normalize_query(query);
         let now = Utc::now();
         let expires = now + Duration::days(ttl_days);
@@ -110,6 +118,15 @@ impl FilamentCache {
         info!("Cleared {} expired cache entries", count);
         Ok(count)
     }
+}
+
+/// Below this confidence a result is a failed lookup rather than an answer
+/// (see the extraction prompts). Keeping it would hide the filament from every
+/// later search for a month.
+const MIN_CACHED_CONFIDENCE: f32 = 0.3;
+
+fn worth_keeping(specs: &FilamentSpecs) -> bool {
+    specs.extraction_confidence >= MIN_CACHED_CONFIDENCE
 }
 
 /// Normalize a query key: lowercase, trim whitespace, collapse multiple spaces.
@@ -299,6 +316,28 @@ mod tests {
         let result = cache.get("test pla").unwrap().unwrap();
         assert_eq!(result.serial, "PLA v2");
         assert_eq!(result.nozzle_temp_min, Some(195));
+    }
+
+    #[test]
+    fn a_failed_lookup_is_neither_stored_nor_returned() {
+        let dir = TempDir::new().unwrap();
+        let cache = FilamentCache::new(&dir.path().join("cache.db")).unwrap();
+        let mut empty = make_test_specs("Empty");
+        empty.extraction_confidence = 0.0;
+
+        cache.put("PLA", &make_test_specs("Good"), 30).unwrap();
+        cache.put("pla", &empty, 30).unwrap();
+        assert_eq!(cache.get("PLA").unwrap().unwrap().serial, "Good");
+
+        // A row an earlier version stored is ignored too.
+        cache
+            .conn
+            .execute(
+                "UPDATE filament_cache SET specs_json = ?1",
+                params![serde_json::to_string(&empty).unwrap()],
+            )
+            .unwrap();
+        assert!(cache.get("PLA").unwrap().is_none());
     }
 
     #[test]

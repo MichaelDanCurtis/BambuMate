@@ -22,7 +22,7 @@ use crate::str_utils::truncate_with_ellipsis;
 /// * `page_text` - Plain text content of the manufacturer page (already converted from HTML)
 /// * `filament_name` - The filament name to extract specs for
 /// * `provider` - AI provider: "claude", "openai", "kimi", or "openrouter"
-/// * `model` - Model identifier (e.g., "claude-sonnet-4-20250514", "gpt-4o")
+/// * `model` - Model identifier (e.g., "claude-sonnet-5", "gpt-5.5")
 /// * `api_key` - API key for the provider (retrieved from keychain at command layer)
 ///
 /// # Errors
@@ -664,6 +664,11 @@ fn build_api_client() -> Result<reqwest::Client, String> {
     Ok(SHARED.get().cloned().unwrap_or(client))
 }
 
+/// Most tokens a cloud model may spend on one reply. The answers are short,
+/// but a reasoning model's thinking counts too, and running out mid-thought
+/// returns nothing while still costing the tokens.
+pub(crate) const CLOUD_REPLY_TOKENS: u32 = 8192;
+
 /// Handle API response: check status and extract body text.
 async fn handle_api_response(
     response: reqwest::Response,
@@ -702,7 +707,7 @@ async fn call_claude(
 
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": 2048,
+        "max_tokens": CLOUD_REPLY_TOKENS,
         "system": "You are a filament specification extraction assistant. Always respond with valid JSON only, no markdown formatting or code blocks.",
         "messages": [
             {"role": "user", "content": prompt}
@@ -736,14 +741,27 @@ async fn call_claude(
         msg
     })?;
 
-    resp_json["content"][0]["text"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
-            let msg = "No text content in Claude API response".to_string();
-            error!("{}", msg);
-            msg
-        })
+    claude_reply_text(&resp_json).inspect_err(|msg| error!("{}", msg))
+}
+
+/// The answer in a Claude Messages API reply: its first text block. Current
+/// models think before they answer unless told otherwise, so `content` often
+/// starts with a `thinking` block.
+pub(crate) fn claude_reply_text(reply: &serde_json::Value) -> Result<String, String> {
+    let text = reply["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .find_map(|block| block["text"].as_str().filter(|t| !t.trim().is_empty()));
+    match (text, reply["stop_reason"].as_str()) {
+        (Some(text), _) => Ok(text.to_string()),
+        (None, Some("max_tokens")) => {
+            Err("Claude used up its reply limit before answering. Try again.".to_string())
+        }
+        (None, Some("refusal")) => Err("Claude declined to answer this request.".to_string()),
+        (None, _) => Err("No text content in Claude API response".to_string()),
+    }
 }
 
 /// Call the OpenAI API with structured output (json_schema response_format).
@@ -757,7 +775,7 @@ async fn call_openai(
 
     let body = serde_json::json!({
         "model": model,
-        "max_completion_tokens": 2048,
+        "max_completion_tokens": CLOUD_REPLY_TOKENS,
         "messages": [
             {"role": "user", "content": prompt}
         ],
@@ -815,7 +833,7 @@ async fn call_kimi(api_key: &str, model: &str, prompt: &str) -> Result<String, S
 
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": 2048,
+        "max_tokens": CLOUD_REPLY_TOKENS,
         "messages": [
             {"role": "user", "content": prompt}
         ],
@@ -873,7 +891,7 @@ async fn call_openrouter(
 
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": 2048,
+        "max_tokens": CLOUD_REPLY_TOKENS,
         "messages": [
             {"role": "system", "content": "You are a filament specification extraction assistant. Always respond with valid JSON only, no markdown formatting or code blocks."},
             {"role": "user", "content": prompt}
@@ -1213,6 +1231,35 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("Unsupported AI provider"), "{err}");
         assert!(err.contains("nope"), "{err}");
+    }
+
+    #[test]
+    fn the_claude_answer_is_found_behind_a_thinking_block() {
+        let reply = serde_json::json!({
+            "stop_reason": "end_turn",
+            "content": [
+                {"type": "thinking", "thinking": "", "signature": "x"},
+                {"type": "text", "text": "{\"a\":1}"}
+            ]
+        });
+        assert_eq!(claude_reply_text(&reply).unwrap(), "{\"a\":1}");
+        let plain = serde_json::json!({"content": [{"type": "text", "text": "hi"}]});
+        assert_eq!(claude_reply_text(&plain).unwrap(), "hi");
+    }
+
+    #[test]
+    fn a_claude_reply_without_an_answer_says_why() {
+        let reply = |stop: &str| {
+            serde_json::json!({
+                "stop_reason": stop,
+                "content": [{"type": "thinking", "thinking": ""}]
+            })
+        };
+        let why = |stop: &str| claude_reply_text(&reply(stop)).unwrap_err();
+        assert!(why("max_tokens").contains("reply limit"));
+        assert!(why("refusal").contains("declined"));
+        assert!(why("end_turn").contains("No text content"));
+        assert!(claude_reply_text(&serde_json::json!({})).is_err());
     }
 
     #[test]

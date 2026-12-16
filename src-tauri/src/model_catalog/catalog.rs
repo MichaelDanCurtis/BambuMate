@@ -78,9 +78,30 @@ pub async fn get_catalog(app: &AppHandle, provider: &str) -> Vec<CatalogEntry> {
         }
         Err(e) => warn!("Live catalog fetch failed for {}: {}", provider, e),
     }
-    let entries = bundled_snapshot(provider);
+    let entries = offline_entries(app, provider);
     memory_put(&key, &entries);
     entries
+}
+
+/// What to use when the live catalog can't be read: the last copy saved, old
+/// or not, before the snapshot the app shipped with. The snapshot is always
+/// the older of the two and may not know the user's model.
+fn offline_entries(app: &AppHandle, provider: &str) -> Vec<CatalogEntry> {
+    disk_read(app, provider)
+        .map(|cache| cache.entries)
+        .filter(|entries| !entries.is_empty())
+        .unwrap_or_else(|| bundled_snapshot(provider))
+}
+
+/// The model to use when the user never chose one: the recommended one of
+/// the catalog the app shipped with, so it can't name a model that was gone
+/// before this version. A local server uses whatever it has loaded.
+pub fn default_model(provider: &str) -> String {
+    let vision: Vec<CatalogEntry> = bundled_snapshot(provider)
+        .into_iter()
+        .filter(CatalogEntry::supports_vision)
+        .collect();
+    super::recommend::pick_recommended(&vision).unwrap_or_else(|| "default".to_string())
 }
 
 pub async fn fetch_now(app: &AppHandle, provider: &str) -> Vec<CatalogEntry> {
@@ -91,8 +112,8 @@ pub async fn fetch_now(app: &AppHandle, provider: &str) -> Vec<CatalogEntry> {
             entries
         }
         Err(e) => {
-            warn!("fetch_now failed for {}: {} — using bundled", provider, e);
-            let entries = bundled_snapshot(provider);
+            warn!("fetch_now failed for {}: {}", provider, e);
+            let entries = offline_entries(app, provider);
             memory_put(provider, &entries);
             entries
         }
@@ -159,10 +180,14 @@ struct DiskCache {
     entries: Vec<CatalogEntry>,
 }
 
-fn disk_load(app: &AppHandle, provider: &str) -> Option<Vec<CatalogEntry>> {
+fn disk_read(app: &AppHandle, provider: &str) -> Option<DiskCache> {
     let path = disk_cache_path(app, provider)?;
     let raw = std::fs::read_to_string(&path).ok()?;
-    let cache: DiskCache = serde_json::from_str(&raw).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn disk_load(app: &AppHandle, provider: &str) -> Option<Vec<CatalogEntry>> {
+    let cache = disk_read(app, provider)?;
     if cache.fetched_at.elapsed().ok()? > disk_ttl(provider) {
         debug!("Disk cache expired for {}", provider);
         return None;
@@ -634,6 +659,20 @@ mod tests {
         }];
         let hit = resolve_id("kimi", "kimi-k2.6-2026-04-21", &catalog);
         assert!(hit.is_some());
+    }
+
+    #[test]
+    fn every_provider_has_a_default_model_from_its_own_catalog() {
+        for provider in BUNDLED_PROVIDERS {
+            let model = default_model(provider);
+            let known = bundled_snapshot(provider);
+            let entry = known.iter().find(|e| e.id == model);
+            assert!(
+                entry.is_some_and(|e| e.supports_vision()),
+                "{provider}: {model}"
+            );
+        }
+        assert_eq!(default_model("local"), "default");
     }
 
     #[test]

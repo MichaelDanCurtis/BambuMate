@@ -11,6 +11,7 @@ use super::image_prep::{image_media_type, prepare_image};
 use super::prompts::{build_defect_analysis_prompt, defect_report_schema};
 use super::types::DefectReport;
 use crate::mapper::DetectedDefect;
+use crate::scraper::extraction::{claude_reply_text, parse_json_response, CLOUD_REPLY_TOKENS};
 use crate::str_utils::truncate_with_ellipsis;
 
 /// Analyze an image for print defects using the specified AI provider.
@@ -99,18 +100,13 @@ pub(crate) async fn complete_vision_json(
 ) -> Result<serde_json::Value, String> {
     let base64_image = prepare_image(image_bytes)?;
     let text = vision_reply(provider, model, api_key, prompt, &base64_image, schema).await?;
-    crate::scraper::extraction::parse_json_response(&text)
+    parse_json_response(&text)
 }
 
 /// Parse the raw JSON response into a DefectReport.
 fn parse_defect_report(response_text: &str) -> Result<DefectReport, String> {
-    let json: serde_json::Value = serde_json::from_str(response_text).map_err(|e| {
-        let truncated = truncate_with_ellipsis(response_text, 500, "...");
-        format!(
-            "Failed to parse defect report JSON: {}. Response: {}",
-            e, truncated
-        )
-    })?;
+    // Models without a JSON mode often wrap the report in a code fence.
+    let json = parse_json_response(response_text)?;
 
     // Parse defects array
     let defects: Vec<DetectedDefect> = json["defects"]
@@ -194,7 +190,7 @@ async fn call_claude_vision(
 
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": CLOUD_REPLY_TOKENS,
         "messages": [{
             "role": "user",
             "content": [
@@ -242,10 +238,7 @@ async fn call_claude_vision(
     let resp_json: serde_json::Value = serde_json::from_str(&body_text)
         .map_err(|e| format!("Failed to parse Claude response: {}", e))?;
 
-    resp_json["content"][0]["text"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "No text content in Claude vision response".to_string())
+    claude_reply_text(&resp_json)
 }
 
 /// Call OpenAI Vision API.
@@ -260,7 +253,7 @@ async fn call_openai_vision(
 
     let body = serde_json::json!({
         "model": model,
-        "max_completion_tokens": 1024,
+        "max_completion_tokens": CLOUD_REPLY_TOKENS,
         "messages": [{
             "role": "user",
             "content": [
@@ -326,7 +319,7 @@ async fn call_kimi_vision(
     // If Kimi doesn't support vision, this will return an error
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": CLOUD_REPLY_TOKENS,
         "messages": [{
             "role": "user",
             "content": [
@@ -385,7 +378,7 @@ async fn call_openrouter_vision(
 
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": CLOUD_REPLY_TOKENS,
         "messages": [{
             "role": "user",
             "content": [
@@ -579,6 +572,12 @@ mod tests {
         assert_eq!(report.defects[0].defect_type, "stringing");
         assert_eq!(report.overall_quality, "acceptable");
         assert_eq!(report.notes, Some("Minor stringing visible".to_string()));
+    }
+
+    #[test]
+    fn a_fenced_defect_report_is_read() {
+        let reply = "```json\n{\"defects\": [], \"overall_quality\": \"good\"}\n```";
+        assert_eq!(parse_defect_report(reply).unwrap().overall_quality, "good");
     }
 
     #[test]

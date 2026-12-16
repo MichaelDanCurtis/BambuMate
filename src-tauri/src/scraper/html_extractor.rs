@@ -128,6 +128,18 @@ pub fn extract(html: &str, filament_name: &str) -> FilamentSpecs {
 
 // ─── JSON-LD ────────────────────────────────────────────────────────────────
 
+/// The page's JSON-LD scripts, as written.
+pub(crate) fn json_ld_blocks(html: &str) -> Vec<String> {
+    let Ok(script_sel) = Selector::parse("script[type='application/ld+json']") else {
+        return Vec::new();
+    };
+    Html::parse_document(html)
+        .select(&script_sel)
+        .map(|el| el.text().collect::<String>().trim().to_string())
+        .filter(|json| !json.is_empty())
+        .collect()
+}
+
 fn try_json_ld(document: &Html, specs: &mut FilamentSpecs, confidence: &mut f32) -> bool {
     let script_sel = match Selector::parse("script[type='application/ld+json']") {
         Ok(s) => s,
