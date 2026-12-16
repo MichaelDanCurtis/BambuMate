@@ -111,14 +111,19 @@ pub fn default_model(provider: &str) -> String {
     super::recommend::pick_recommended(&vision).unwrap_or_else(|| "default".to_string())
 }
 
-/// `most`, or the model's own reply limit when that is lower: a provider
-/// refuses a request that asks for more than the model can write. Only older
-/// models are that limited, so the catalog the app shipped with knows them.
+/// `most`, or less where the model allows less: a provider refuses a request
+/// that asks for more than the model can write, or for more than fits beside
+/// the prompt in its context window, half of which is left to the prompt.
+/// Only older models are that limited, so the catalog the app shipped with
+/// knows them.
 pub fn reply_tokens(provider: &str, model: &str, most: u32) -> u32 {
-    resolve_id(provider, model, &bundled_snapshot(provider))
-        .and_then(|entry| entry.output)
-        .filter(|limit| *limit > 0)
-        .map_or(most, |limit| limit.min(most))
+    let catalog = bundled_snapshot(provider);
+    let Some(entry) = resolve_id(provider, model, &catalog) else {
+        return most;
+    };
+    let own = entry.output.filter(|limit| *limit > 0);
+    let half = entry.context.filter(|size| *size > 0).map(|size| size / 2);
+    [own, half].into_iter().flatten().fold(most, u32::min)
 }
 
 pub async fn fetch_now(app: &AppHandle, provider: &str) -> Vec<CatalogEntry> {
@@ -191,16 +196,27 @@ fn disk_cache_path(app: &AppHandle, provider: &str) -> Option<PathBuf> {
     cache_dir(app).map(|d| d.join(format!("{}.json", provider)))
 }
 
+/// Raised when entries saved by an older version would mislead this one.
+/// 1: quality tiers know which models draw pictures instead of answering.
+const CACHE_FORMAT: u32 = 1;
+
 #[derive(Serialize, Deserialize)]
 struct DiskCache {
+    /// Required, so a file from before there was one doesn't parse.
+    format: u32,
     fetched_at: SystemTime,
     entries: Vec<CatalogEntry>,
 }
 
 fn disk_read(app: &AppHandle, provider: &str) -> Option<DiskCache> {
     let path = disk_cache_path(app, provider)?;
-    let raw = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&raw).ok()
+    parse_cache(&std::fs::read_to_string(&path).ok()?)
+}
+
+fn parse_cache(raw: &str) -> Option<DiskCache> {
+    serde_json::from_str::<DiskCache>(raw)
+        .ok()
+        .filter(|cache| cache.format == CACHE_FORMAT)
 }
 
 fn disk_load(app: &AppHandle, provider: &str) -> Option<Vec<CatalogEntry>> {
@@ -220,6 +236,7 @@ fn disk_load(app: &AppHandle, provider: &str) -> Option<Vec<CatalogEntry>> {
 fn disk_save(app: &AppHandle, provider: &str, entries: &[CatalogEntry]) -> Result<(), String> {
     let path = disk_cache_path(app, provider).ok_or("app_data_dir unavailable")?;
     let cache = DiskCache {
+        format: CACHE_FORMAT,
         fetched_at: SystemTime::now(),
         entries: entries.to_vec(),
     };
@@ -712,11 +729,29 @@ mod tests {
     fn a_reply_limit_never_exceeds_what_the_model_can_write() {
         assert_eq!(reply_tokens("openai", "gpt-4-turbo", 8192), 4096);
         assert_eq!(reply_tokens("openrouter", "amazon/nova-pro-v1", 8192), 5120);
+        // Its context is 8192 tokens, for the prompt and the reply together.
+        let small = "meta-llama/llama-3-8b-instruct";
+        assert_eq!(reply_tokens("openrouter", small, 8192), 4096);
         for provider in BUNDLED_PROVIDERS {
             let model = default_model(provider);
             assert_eq!(reply_tokens(provider, &model, 8192), 8192, "{model}");
         }
         assert_eq!(reply_tokens("openai", "not-a-model", 8192), 8192);
+    }
+
+    #[test]
+    fn a_catalog_saved_by_an_older_version_is_read_again() {
+        let cache = DiskCache {
+            format: CACHE_FORMAT,
+            fetched_at: SystemTime::now(),
+            entries: bundled_snapshot("openrouter"),
+        };
+        let mut saved = serde_json::to_value(&cache).unwrap();
+        assert!(parse_cache(&saved.to_string()).is_some());
+        saved["format"] = 0.into();
+        assert!(parse_cache(&saved.to_string()).is_none());
+        saved.as_object_mut().unwrap().remove("format");
+        assert!(parse_cache(&saved.to_string()).is_none());
     }
 
     #[test]

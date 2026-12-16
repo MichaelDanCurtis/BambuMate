@@ -681,9 +681,17 @@ pub(crate) const CLOUD_TIMEOUT: Duration = Duration::from_secs(180);
 /// Being offline shows long before that.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub(crate) fn cloud_timeout_message(api: &str, provider: &str) -> String {
-    let seconds = CLOUD_TIMEOUT.as_secs();
-    format!("{api} timeout after {seconds}s for provider '{provider}'")
+/// Why a request to a cloud provider failed. Not getting a connection in time
+/// counts as a timeout too, so that is asked first.
+pub(crate) fn cloud_send_error(api: &str, provider: &str, e: &reqwest::Error) -> String {
+    if e.is_connect() {
+        format!("{api} can't reach {provider}. Check your internet connection.")
+    } else if e.is_timeout() {
+        let seconds = CLOUD_TIMEOUT.as_secs();
+        format!("{api} timeout after {seconds}s for provider '{provider}'")
+    } else {
+        format!("{api} request failed for {provider}: {e}")
+    }
 }
 
 /// Handle API response: check status and extract body text.
@@ -741,11 +749,7 @@ async fn call_claude(
         .send()
         .await
         .map_err(|e| {
-            let msg = if e.is_timeout() {
-                cloud_timeout_message("LLM API", "claude")
-            } else {
-                format!("LLM API request failed for claude: {}", e)
-            };
+            let msg = cloud_send_error("LLM API", "claude", &e);
             error!("{}", msg);
             msg
         })?;
@@ -853,11 +857,7 @@ async fn call_openai(
         .send()
         .await
         .map_err(|e| {
-            let msg = if e.is_timeout() {
-                cloud_timeout_message("LLM API", "openai")
-            } else {
-                format!("LLM API request failed for openai: {}", e)
-            };
+            let msg = cloud_send_error("LLM API", "openai", &e);
             error!("{}", msg);
             msg
         })?;
@@ -900,11 +900,7 @@ async fn call_kimi(api_key: &str, model: &str, prompt: &str) -> Result<String, S
         .send()
         .await
         .map_err(|e| {
-            let msg = if e.is_timeout() {
-                cloud_timeout_message("LLM API", "kimi")
-            } else {
-                format!("LLM API request failed for kimi: {}", e)
-            };
+            let msg = cloud_send_error("LLM API", "kimi", &e);
             error!("{}", msg);
             msg
         })?;
@@ -953,11 +949,7 @@ async fn call_openrouter(
         .send()
         .await
         .map_err(|e| {
-            let msg = if e.is_timeout() {
-                cloud_timeout_message("LLM API", "openrouter")
-            } else {
-                format!("LLM API request failed for openrouter: {}", e)
-            };
+            let msg = cloud_send_error("LLM API", "openrouter", &e);
             error!("{}", msg);
             msg
         })?;
@@ -1007,13 +999,13 @@ async fn call_local(api_key: &str, model: &str, prompt: &str) -> Result<String, 
         .send()
         .await
         .map_err(|e| {
-            let msg = if e.is_timeout() {
-                "LLM API timeout after 60s for local server".to_string()
-            } else if e.is_connect() {
+            let msg = if e.is_connect() {
                 format!(
                     "Cannot connect to local server at {}. Is your local model server running?",
                     base_url
                 )
+            } else if e.is_timeout() {
+                "LLM API timeout after 60s for local server".to_string()
             } else {
                 format!("LLM API request failed for local server: {}", e)
             };
@@ -1297,6 +1289,23 @@ mod tests {
         assert!(claude_reply_text(&cut_off)
             .unwrap_err()
             .contains("reply limit"));
+    }
+
+    /// A connection that can't be made in time is also a timeout, but not one
+    /// of the length the timeout message names.
+    #[tokio::test]
+    async fn no_connection_is_not_called_a_slow_answer() {
+        let client = reqwest::Client::new();
+        let refused = client.get("http://127.0.0.1:1/").send().await;
+        let refused = cloud_send_error("LLM API", "kimi", &refused.unwrap_err());
+        assert!(refused.contains("can't reach kimi"), "{refused}");
+
+        // Accepts the connection and never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", silent.local_addr().unwrap());
+        let slow = client.get(url).timeout(Duration::from_millis(50)).send();
+        let slow = cloud_send_error("LLM API", "kimi", &slow.await.unwrap_err());
+        assert!(slow.contains("timeout after 180s"), "{slow}");
     }
 
     #[test]

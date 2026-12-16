@@ -231,8 +231,8 @@ const PAGE_LIMIT: usize = 50_000;
 /// Most of those bytes the page's title, descriptions and JSON-LD may take.
 const STRUCTURED_LIMIT: usize = 15_000;
 
-/// A page with less text than this is built by its scripts. Its start, as
-/// HTML, is then the best there is to send.
+/// A page with less text than this is built by its scripts, so the start of
+/// its HTML is sent as well.
 const MIN_PAGE_TEXT: usize = 500;
 
 /// Whether `html` is too long to send as it is, so `page_for_prompt` sends
@@ -270,7 +270,9 @@ fn page_for_prompt(html: &str) -> String {
     let text = super::http_client::ScraperHttpClient::html_to_text(html);
     let text = crate::str_utils::safe_prefix(&text, PAGE_LIMIT - data.len());
     if text.trim().len() < MIN_PAGE_TEXT && !data.contains('{') {
-        crate::str_utils::safe_prefix(html, PAGE_LIMIT).to_string()
+        let shown = format!("{data}\n{}", text.trim());
+        let start = crate::str_utils::safe_prefix(html, PAGE_LIMIT - shown.len());
+        format!("PAGE TEXT:\n{shown}\n\nSTART OF THE PAGE'S HTML:\n{start}")
     } else if data.is_empty() {
         text.to_string()
     } else {
@@ -883,11 +885,14 @@ mod tests {
 
         // Built by scripts, so it has no text to send.
         let scripted = format!(
-            "<head><title>PLA</title></head><script>data={{temp:210}};{}</script>",
+            "<head><title>PLA</title></head><script>data={{temp:210}};{}</script>\
+             <p>Bed 60</p>",
             "var x = 1;".repeat(20_000)
         );
-        assert!(page_for_prompt(&scripted).contains("temp:210"));
-        assert!(page_for_prompt(&scripted).len() <= PAGE_LIMIT);
+        let prompt = page_for_prompt(&scripted);
+        assert!(prompt.contains("temp:210") && prompt.contains("Bed 60"));
+        assert!(all_text_was_sent(&scripted));
+        assert!(prompt.len() <= PAGE_LIMIT + 100);
 
         // However much text a page has, the prompt stays bounded.
         let wordy = format!("<body><p>{}</p></body>", "wörds ".repeat(50_000));

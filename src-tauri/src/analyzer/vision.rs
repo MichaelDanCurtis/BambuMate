@@ -12,7 +12,7 @@ use super::prompts::{build_defect_analysis_prompt, defect_report_schema};
 use super::types::DefectReport;
 use crate::mapper::DetectedDefect;
 use crate::scraper::extraction::{
-    chat_reply_text, claude_reply_text, cloud_timeout_message, parse_json_response, reply_tokens,
+    chat_reply_text, claude_reply_text, cloud_send_error, parse_json_response, reply_tokens,
     CLOUD_TIMEOUT, CONNECT_TIMEOUT,
 };
 use crate::str_utils::truncate_with_ellipsis;
@@ -229,13 +229,7 @@ async fn call_claude_vision(
         .json(&body)
         .send()
         .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                cloud_timeout_message("Vision API", "claude")
-            } else {
-                format!("Vision API request failed for claude: {}", e)
-            }
-        })?;
+        .map_err(|e| cloud_send_error("Vision API", "claude", &e))?;
 
     let body_text = handle_api_response(response, "claude").await?;
 
@@ -293,13 +287,7 @@ async fn call_openai_vision(
         .json(&body)
         .send()
         .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                cloud_timeout_message("Vision API", "openai")
-            } else {
-                format!("Vision API request failed for openai: {}", e)
-            }
-        })?;
+        .map_err(|e| cloud_send_error("Vision API", "openai", &e))?;
 
     let body_text = handle_api_response(response, "openai").await?;
 
@@ -351,13 +339,7 @@ async fn call_kimi_vision(
         .json(&body)
         .send()
         .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                cloud_timeout_message("Vision API", "kimi")
-            } else {
-                format!("Vision API request failed for kimi: {}", e)
-            }
-        })?;
+        .map_err(|e| cloud_send_error("Vision API", "kimi", &e))?;
 
     let body_text = handle_api_response(response, "kimi").await?;
 
@@ -414,13 +396,7 @@ async fn call_openrouter_vision(
         .json(&body)
         .send()
         .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                cloud_timeout_message("Vision API", "openrouter")
-            } else {
-                format!("Vision API request failed for openrouter: {}", e)
-            }
-        })?;
+        .map_err(|e| cloud_send_error("Vision API", "openrouter", &e))?;
 
     let body_text = handle_api_response(response, "openrouter").await?;
 
@@ -479,13 +455,13 @@ async fn call_local_vision(
         .send()
         .await
         .map_err(|e| {
-            if e.is_timeout() {
-                "Vision API timeout after 90s for local server".to_string()
-            } else if e.is_connect() {
+            if e.is_connect() {
                 format!(
                     "Cannot connect to local server at {}. Is your local model server running?",
                     base_url
                 )
+            } else if e.is_timeout() {
+                "Vision API timeout after 90s for local server".to_string()
             } else {
                 format!("Vision API request failed for local server: {}", e)
             }
